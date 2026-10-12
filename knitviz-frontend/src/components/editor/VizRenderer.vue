@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, reactive, ref, shallowRef } from "vue";
 import { snapshotToGraph, type GraphSnapshot } from "@/knitgraph/snapshot";
 import { PatternViz3D } from "@/knitgraph/3d/viz";
-import { GraphWorkerMessageType, type GraphWorkerRequest, type GraphWorkerResponse, type WorkerNodeState } from "@/knitgraph/workerProtocol";
+// Worker protocol removed: all simulation is now main-thread only
 import type { VizStatus } from "@/components/editor/editor.types";
 
 const initialStatus: VizStatus = {
@@ -20,22 +20,51 @@ const CANCEL_TIMEOUT_MS = 800;
 const emit = defineEmits<{
   (e: "status", payload: VizStatus): void;
   (e: "viz-ready", payload: PatternViz3D): void;
+  (e: "error", payload: string): void;
 }>();
+
+const toErrorMessage = (error: unknown, fallback: string) => {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+
+  if (typeof error === "string" && error.length > 0) {
+    return error;
+  }
+
+  return fallback;
+};
+
+const emitError = (context: string, error: unknown) => {
+  const reason = toErrorMessage(error, "Unknown error");
+  emit("error", `${context}: ${reason}`);
+};
 
 const containerRef = ref<HTMLElement | null>(null);
 
 const hostId = `pattern_viz_${Math.random().toString(36).slice(2, 9)}`;
 const resizeObserver = ref<ResizeObserver | null>(null);
-const graphWorker = shallowRef<Worker | null>(null);
+// Removed: no worker
 const isMounted = ref(false);
 const viz = shallowRef<PatternViz3D | null>(null);
 const cancelTimeoutId = ref<number | null>(null);
+const simulationFrameId = ref<number | null>(null);
+const simulationRunning = ref(false);
+const simulationStepCount = ref(0);
       
 const runId = ref(0);
 const currentRunSnapshot = shallowRef<GraphSnapshot | null>(null);
 const pendingSnapshot = shallowRef<GraphSnapshot | null>(null);
 
 const status = reactive<VizStatus>({ ...initialStatus });
+
+const stopSimulationLoop = () => {
+  simulationRunning.value = false;
+  if (simulationFrameId.value !== null) {
+    window.cancelAnimationFrame(simulationFrameId.value);
+    simulationFrameId.value = null;
+  }
+};
 
 const cloneInitialStatus = (): VizStatus => ({ ...initialStatus });
 
@@ -51,7 +80,9 @@ onMounted(() => {
   }
 
   resizeObserver.value = new ResizeObserver(() => {
-    resize();
+    if (viz.value) {
+      viz.value.resize();
+    }
   });
 
   resizeObserver.value.observe(containerRef.value);
@@ -66,7 +97,7 @@ onMounted(() => {
 
 const startRun = (snapshot: GraphSnapshot) => {
   if (snapshot.nodes.length === 0) {
-    resetStatus();
+    setStatus(cloneInitialStatus());
     return;
   }
 
@@ -77,35 +108,29 @@ const startRun = (snapshot: GraphSnapshot) => {
 
   runId.value += 1;
   currentRunSnapshot.value = cloneSnapshot(snapshot);
-  dispose();
+  if (viz.value) {
+    viz.value.dispose();
+    viz.value = null;
+  }
 
   setStatusLoading();
 
-  try {
-    ensureWorker();
-  } catch {
-    const currentSnapshot = currentRunSnapshot.value;
-    if (!currentSnapshot) {
-      resetStatus();
-      return;
-    }
-
-    void createRendererWithoutWorker(currentSnapshot).then((isRendererReady) => {
-      if (!isRendererReady) {
-        resetStatus();
-        return;
-      }
-
-      setStatusReady();
-    });
-
+  // Directly create renderer and run simulation on main thread
+  const currentSnapshot = currentRunSnapshot.value;
+  if (!currentSnapshot) {
+    setStatus(cloneInitialStatus());
     return;
   }
-
-  postToWorker({
-    type: GraphWorkerMessageType.Init,
-    runId: runId.value,
-    snapshot: currentRunSnapshot.value,
+  void createRendererWithoutWorker(currentSnapshot).then((isRendererReady) => {
+    if (!isRendererReady) {
+      setStatus(cloneInitialStatus());
+      return;
+    }
+    setStatusReady();
+  }).catch((error) => {
+    console.error("Failed to create renderer:", error);
+    emitError("Render failed", error);
+    setStatus(cloneInitialStatus());
   });
 };
 
@@ -113,28 +138,12 @@ const cancelRun = () => {
   if (!status.isLoading && !status.isReady) {
     return;
   }
-
   clearCancelTimeout();
-
   setStatus({
     isCancelling: true,
     isSimulationStopping: false,
   });
-
-  postToWorker({
-    type: GraphWorkerMessageType.Cancel,
-    runId: runId.value,
-  });
-
-  cancelTimeoutId.value = window.setTimeout(() => {
-    cancelTimeoutId.value = null;
-    if (!status.isCancelling) {
-      return;
-    }
-
-    disposeWorker();
-    clearRunState();
-  }, CANCEL_TIMEOUT_MS);
+  clearRunState();
 };
 
 const toggleRun = (snapshot: GraphSnapshot) => {
@@ -146,47 +155,81 @@ const toggleRun = (snapshot: GraphSnapshot) => {
   startRun(snapshot);
 };
 
+// Main-thread simulation logic (implement as needed)
 const startSimulation = (timeStep: number) => {
-  if (!status.isReady || !graphWorker.value || status.isSimulationStopping) {
+  if (!status.isReady || !viz.value || simulationRunning.value) {
     return;
   }
+
+  stopSimulationLoop();
+
+  const normalizedTimeStepMs = Number.isFinite(timeStep) && timeStep > 0 ? timeStep : 100;
+  const physicsDelta = 0.1;
+  let lastStepAt = performance.now();
+  simulationRunning.value = true;
+  simulationStepCount.value = status.step;
 
   setStatus({
     isRunning: true,
     isSimulationStopping: false,
   });
-  postToWorker({
-    type: GraphWorkerMessageType.StartSim,
-    runId: runId.value,
-    timeStep,
-  });
+
+  const tick = (now: number) => {
+    if (!viz.value || !simulationRunning.value) {
+      stopSimulationLoop();
+      setStatus({
+        isRunning: false,
+        isSimulationStopping: false,
+      });
+      return;
+    }
+
+    const elapsed = now - lastStepAt;
+    if (elapsed >= normalizedTimeStepMs) {
+      lastStepAt = now;
+      try {
+        const accDeltaRaw = viz.value.stepSim(physicsDelta);
+        simulationStepCount.value += 1;
+        const accDelta = Number.isFinite(accDeltaRaw) ? accDeltaRaw : status.accDelta;
+        setStatus({
+          isRunning: true,
+          step: simulationStepCount.value,
+          accDelta,
+        });
+      } catch (error) {
+        console.error("Simulation step failed:", error);
+        emitError("Simulation failed", error);
+        stopSimulationLoop();
+        setStatus({
+          isRunning: false,
+          isSimulationStopping: false,
+        });
+        return;
+      }
+    }
+
+    simulationFrameId.value = window.requestAnimationFrame(tick);
+  };
+
+  simulationFrameId.value = window.requestAnimationFrame(tick);
 };
 
 const stopSimulation = () => {
-  if (!status.isReady || status.isSimulationStopping) {
+  if (!status.isReady || !simulationRunning.value) {
     return;
   }
-
+  stopSimulationLoop();
   setStatus({
-    isSimulationStopping: true,
-  });
-
-  postToWorker({
-    type: GraphWorkerMessageType.StopSim,
-    runId: runId.value,
+    isRunning: false,
+    isSimulationStopping: false,
   });
 };
 
 const toggleSimulation = (timeStep: number) => {
-  if (status.isSimulationStopping) {
-    return;
-  }
-
   if (status.isRunning) {
     stopSimulation();
     return;
   }
-
   startSimulation(timeStep);
 };
 
@@ -226,7 +269,11 @@ const cloneSnapshot = (snapshot: GraphSnapshot) => {
 
 const clearRunState = (clearSnapshot = true) => {
   clearCancelTimeout();
-  dispose();
+  stopSimulationLoop();
+  if (viz.value) {
+    viz.value.dispose();
+    viz.value = null;
+  }
 
   if (clearSnapshot) {
     currentRunSnapshot.value = null;
@@ -235,154 +282,9 @@ const clearRunState = (clearSnapshot = true) => {
   setStatus(cloneInitialStatus());
 };
 
-const createRendererWithWorker = async (snapshot: GraphSnapshot, nodeStates: WorkerNodeState[]) => {
-  if (!(await waitForHostToStart())) {
-    return false;
-  }
+// Removed: worker-based renderer creation
 
-  dispose();
-
-  const graph = snapshotToGraph(snapshot);
-  const workerViz = new PatternViz3D(`#${hostId}`, graph, { deferCompute: true });
-
-  workerViz.updateNodes(nodeStates);
-  workerViz.resize();
-
-  viz.value = workerViz;
-  emit("viz-ready", workerViz);
-  return true;
-};
-
-const updateNodes = (nodeStates: WorkerNodeState[]) => {
-  viz.value?.updateNodes(nodeStates);
-};
-
-const resize = () => {
-  viz.value?.resize();
-};
-
-const dispose = () => {
-  if (viz.value) {
-    viz.value.dispose();
-    viz.value = null;
-  }
-};
-
-const resetStatus = () => {
-  setStatus(cloneInitialStatus());
-};
-
-const renderOffline = async (snapshot: GraphSnapshot | null) => {
-  if (!snapshot) {
-    dispose();
-    resetStatus();
-    return false;
-  }
-
-  const isRendererReady = await createRendererWithoutWorker(snapshot);
-  if (!isRendererReady) {
-    resetStatus();
-    return false;
-  }
-
-  setStatusReady();
-  return true;
-};
-
-const disposeWorker = () => {
-  if (graphWorker.value) {
-    graphWorker.value.terminate();
-    graphWorker.value = null;
-  }
-};
-
-const postToWorker = (message: GraphWorkerRequest) => {
-  graphWorker.value?.postMessage(message);
-};
-
-const onWorkerMessageReceived = async (payload: GraphWorkerResponse) => {
-  if (payload.runId !== runId.value) {
-    return;
-  }
-
-  switch (payload.type) {
-    case GraphWorkerMessageType.Ready: {
-      const snapshot = currentRunSnapshot.value;
-      if (!snapshot) {
-        return;
-      }
-
-      const isRendererReady = await createRendererWithWorker(snapshot, payload.nodeStates);
-      if (!isRendererReady) {
-        resetStatus();
-        return;
-      }
-
-      setStatusReady();
-      return;
-    }
-    case GraphWorkerMessageType.SimulationStep: {
-      setStatus({
-        isRunning: true,
-        step: payload.step,
-        accDelta: payload.accDelta,
-      });
-
-      updateNodes(payload.nodeStates);
-      return;
-    }
-    case GraphWorkerMessageType.SimStopped: {
-      setStatus({
-        isRunning: false,
-        isSimulationStopping: false,
-        step: payload.step,
-      });
-
-      return;
-    }
-    case GraphWorkerMessageType.Canceled: {
-      disposeWorker();
-      clearRunState();
-      return;
-    }
-    case GraphWorkerMessageType.Error: {
-      const snapshot = currentRunSnapshot.value;
-      disposeWorker();
-      await renderOffline(snapshot);
-      return;
-    }
-  }
-};
-
-const ensureWorker = () => {
-  if (graphWorker.value) {
-    return;
-  }
-
-  let worker: Worker;
-  try {
-    worker = new Worker(new URL("../../workers/graphRender.worker.ts", import.meta.url), {
-      type: "module",
-    });
-  } catch (error) {
-    console.error("Failed to create graph worker:", error);
-    throw error;
-  }
-
-  worker.onmessage = (event: MessageEvent<GraphWorkerResponse>) => {
-    onWorkerMessageReceived(event.data);
-  };
-
-  worker.onerror = (event) => {
-    console.error(event.message);
-    const snapshot = currentRunSnapshot.value;
-
-    disposeWorker();
-    void renderOffline(snapshot);
-  };
-
-  graphWorker.value = worker;
-};
+// Removed: worker creation and management
 
 const isHostReady = () => {
   const host = document.getElementById(hostId);
@@ -413,7 +315,10 @@ const createRendererWithoutWorker = async (snapshot: GraphSnapshot) => {
     return false;
   }
 
-  dispose();
+  if (viz.value) {
+    viz.value.dispose();
+    viz.value = null;
+  }
   const graph = snapshotToGraph(snapshot);
   const nextViz = new PatternViz3D(`#${hostId}`, graph);
   nextViz.resize();
@@ -428,24 +333,20 @@ onBeforeUnmount(() => {
     resizeObserver.value.disconnect();
     resizeObserver.value = null;
   }
-  
   clearCancelTimeout();
+  stopSimulationLoop();
   cancelRun();
-  disposeWorker();
-  dispose();
+    // Removed stray call to undefined dispose()
 });
 
 defineExpose({
-  create: createRendererWithWorker,
-  updateNodes,
   startRun,
   cancelRun,
   toggleRun,
   startSimulation,
   stopSimulation,
   toggleSimulation,
-  dispose,
-  resize,
+  // No direct expose for dispose/resize; use viz.value methods if needed
   getStatus: () => status,
   getViz: () => viz.value,
 });

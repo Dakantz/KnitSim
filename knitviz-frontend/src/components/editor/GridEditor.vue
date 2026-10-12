@@ -15,14 +15,20 @@ import {
 	MAX_GRID_COLS,
 	MAX_GRID_ROWS,
 } from "@/components/editor/editor.constants";
-import type { GridCellState } from "@/components/editor/editor.types";
+import type { GridCellState, GridEditorState } from "@/components/editor/editor.types";
 
 const STITCH_OPTIONS = ["KNIT", "PURL", "YARN_OVER"] as const;
+const PAINT_MODES = ["COLOR_AND_STITCH", "COLOR_ONLY"] as const;
+const CAST_ON_MODES = ["round", "flat"] as const;
+const LABEL_MODES = ["ABBREVIATION", "UNICODE"] as const;
+type PaintMode = (typeof PAINT_MODES)[number];
+type CastOnMode = (typeof CAST_ON_MODES)[number];
+type LabelMode = (typeof LABEL_MODES)[number];
 
 const emit = defineEmits<{
 	(e: "generate", payload: {
 		graph: GraphSnapshot;
-		grid: { rows: number; cols: number; cells: GridCellState[] };
+		grid: GridEditorState;
 	}): void;
 }>();
 
@@ -33,20 +39,38 @@ const gridState = reactive({
 	activeColor: DEFAULT_GRID_COLOR,
 	rows: DEFAULT_GRID_ROWS,
 	cols: DEFAULT_GRID_COLS,
+	paintMode: "COLOR_AND_STITCH" as PaintMode,
+	castOnMode: "round" as CastOnMode,
+	labelMode: "ABBREVIATION" as LabelMode,
+	cellSize: 20,
 	isPainting: false,
 	cellMatrix: [] as GridCellState[][],
 });
 
 const stitchOptions = STITCH_OPTIONS;
+const paintModes = PAINT_MODES;
+const castOnModes = CAST_ON_MODES;
+const labelModes = LABEL_MODES;
 const sampleNames = sampleStore.names;
-const cellSize = 20;
 const cellGap = 2;
+const MIN_CELL_SIZE = 1;
+const MAX_CELL_SIZE = 42;
+const normalizedCellSize = computed(() => {
+	const next = Math.max(MIN_CELL_SIZE, Math.min(MAX_CELL_SIZE, gridState.cellSize || 20));
+	if (next !== gridState.cellSize) {
+		gridState.cellSize = next;
+	}
+
+	return next;
+});
 
 const loadFromStore = () => {
-	const { matrix } = gridAdapter.fromStore(store.state);
+	const { matrix, castOnMode, cellSize } = gridAdapter.fromStore(store.state);
 	gridState.cellMatrix = matrix.map((row) => row.map((cell) => ({ ...cell })));
 	gridState.rows = gridState.cellMatrix.length;
 	gridState.cols = gridState.cellMatrix[0]?.length ?? 0;
+	gridState.castOnMode = castOnMode;
+	gridState.cellSize = cellSize;
 };
 
 const ensureGridSize = (rows: number, cols: number) => {
@@ -84,8 +108,10 @@ const paintCell = (row: number, col: number) => {
 		return;
 	}
 
-	cell.type = gridState.activeStitch;
 	cell.color = gridState.activeColor;
+	if (gridState.paintMode === "COLOR_AND_STITCH") {
+		cell.type = gridState.activeStitch;
+	}
 };
 
 const paintStart = (row: number, col: number) => {
@@ -123,28 +149,48 @@ const reset = () => {
 const fill = () => {
 	gridState.cellMatrix.forEach((row) => {
 		row.forEach((cell) => {
-			cell.type = gridState.activeStitch;
 			cell.color = gridState.activeColor;
+
+			if (gridState.paintMode === "COLOR_AND_STITCH") {
+				cell.type = gridState.activeStitch;
+			}
 		});
 	});
 };
 
 const generate = () => {
-	const payload = gridAdapter.toStore(gridState.cellMatrix);
+	const payload = gridAdapter.toStore({
+		matrix: gridState.cellMatrix,
+		castOnMode: gridState.castOnMode,
+		cellSize: normalizedCellSize.value,
+	});
 	emit("generate", payload);
 };
 
 const cellsTotal = computed(() => gridState.rows * gridState.cols);
 const cellsFlat = computed(() => gridState.cellMatrix.flat());
-const svgWidth = computed(() => gridState.cols * (cellSize + cellGap) + cellGap);
-const svgHeight = computed(() => gridState.rows * (cellSize + cellGap) + cellGap);
+const svgWidth = computed(() => gridState.cols * (normalizedCellSize.value + cellGap) + cellGap);
+const svgHeight = computed(() => gridState.rows * (normalizedCellSize.value + cellGap) + cellGap);
+const gridLabelFontSize = computed(() => `${Math.max(9, Math.floor(normalizedCellSize.value * 0.46))}px`);
+
+const symbolSets = {
+	ABBREVIATION: {
+		KNIT: "K",
+		PURL: "P",
+		YARN_OVER: "YO",
+		KNIT_OVER: "YO",
+	},
+	UNICODE: {
+		KNIT: "■",
+		PURL: "●",
+		YARN_OVER: "○",
+		KNIT_OVER: "○",
+	},
+} as const;
 
 const getShortType = (type: string) => {
-	const shortMap: Record<string, string> = {
-		YARN_OVER: "YO",
-	};
-
-	return shortMap[type] ?? type.slice(0, 1);
+	const set = symbolSets[gridState.labelMode];
+	return set[type as keyof typeof set] ?? type.slice(0, 1);
 };
 
 loadFromStore();
@@ -205,6 +251,28 @@ onUnmounted(() => {
 				</select>
 			</label>
 			<label>
+				Paint
+				<select v-model="gridState.paintMode">
+					<option v-for="mode in paintModes" :key="mode" :value="mode">{{ mode === "COLOR_ONLY" ? "Color only" : "Color + stitch" }}</option>
+				</select>
+			</label>
+			<label>
+				Cast On
+				<select v-model="gridState.castOnMode">
+					<option v-for="mode in castOnModes" :key="mode" :value="mode">{{ mode }}</option>
+				</select>
+			</label>
+			<label>
+				Cell Size
+				<input v-model.number="gridState.cellSize" type="number" :min="MIN_CELL_SIZE" :max="MAX_CELL_SIZE" />
+			</label>
+			<label>
+				Labels
+				<select v-model="gridState.labelMode">
+					<option v-for="mode in labelModes" :key="mode" :value="mode">{{ mode === "ABBREVIATION" ? "Abbreviation" : "Unicode" }}</option>
+				</select>
+			</label>
+			<label>
 				Color
 				<input v-model="gridState.activeColor" type="color" />
 			</label>
@@ -224,21 +292,22 @@ onUnmounted(() => {
 				<g
 					v-for="cell in cellsFlat"
 					:key="cell.id"
-					:transform="`translate(${cell.col * (cellSize + cellGap) + cellGap}, ${cell.row * (cellSize + cellGap) + cellGap})`"
+					:transform="`translate(${cell.col * (normalizedCellSize + cellGap) + cellGap}, ${cell.row * (normalizedCellSize + cellGap) + cellGap})`"
 					@mousedown.prevent="paintStart(cell.row, cell.col)"
 					@mouseenter="paintDrag(cell.row, cell.col)"
 				>
 					<rect
 						class="grid-cell"
-						:width="cellSize"
-						:height="cellSize"
+						:width="normalizedCellSize"
+						:height="normalizedCellSize"
 						:fill="cell.color"
 						:aria-label="`${cell.type} (${cell.row}, ${cell.col})`"
 					/>
 					<text
-						:x="cellSize/2"
-						:y="cellSize/2"
+						:x="normalizedCellSize / 2"
+						:y="normalizedCellSize / 2"
 						class="grid-label"
+						:style="{ fontSize: gridLabelFontSize }"
 						dominant-baseline="middle"
 						text-anchor="middle"
 					>
@@ -300,10 +369,10 @@ select {
 }
 
 .grid-label {
-	font-size: 9px;
 	font-weight: 700;
 	fill: rgba(17, 31, 39, 0.75);
 	pointer-events: none;
 	user-select: none;
+	font-family: "Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans", "Segoe UI Symbol", "Arial Unicode MS", sans-serif;
 }
 </style>

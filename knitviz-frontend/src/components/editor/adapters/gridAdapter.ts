@@ -1,7 +1,7 @@
 import type { GlobalEditorState } from "@/stores/globalEditorStore";
 import { EditorType } from "@/stores/globalEditorStore";
 import { graphToSnapshot, type GraphSnapshot } from "@/knitgraph/snapshot";
-import { KnitGraph, KnitNodeType } from "@/knitgraph";
+import { KnitGraph, KnitMode, KnitNode, KnitNodeType } from "@/knitgraph";
 import type { EditorAdapter } from "@/components/editor/adapters/adapterInterface";
 import {
   DEFAULT_GRID_COLS,
@@ -42,6 +42,8 @@ const matrixFromSnapshot = (snapshot: GraphSnapshot): GridCellState[][] => {
       rows: DEFAULT_GRID_ROWS,
       cols: DEFAULT_GRID_COLS,
       cells: [],
+      castOnMode: "round",
+      cellSize: 20,
     });
   }
 
@@ -66,6 +68,8 @@ const matrixFromSnapshot = (snapshot: GraphSnapshot): GridCellState[][] => {
       rows: DEFAULT_GRID_ROWS,
       cols: DEFAULT_GRID_COLS,
       cells: [],
+      castOnMode: "round",
+      cellSize: 20,
     });
   }
 
@@ -127,6 +131,8 @@ const toFlat = (matrix: GridCellState[][]): GridEditorState => ({
   rows: matrix.length,
   cols: matrix[0]?.length || 0,
   cells: matrix.flat().map((cell) => ({ ...cell })),
+  castOnMode: "round",
+  cellSize: 20,
 });
 
 const defaultMatrix = () =>
@@ -134,6 +140,8 @@ const defaultMatrix = () =>
     rows: DEFAULT_GRID_ROWS,
     cols: DEFAULT_GRID_COLS,
     cells: [],
+    castOnMode: "round",
+    cellSize: 20,
   });
 
 const normalizeStitchType = (value: string): KnitNodeType => {
@@ -150,12 +158,18 @@ const normalizeStitchType = (value: string): KnitNodeType => {
   return KnitNodeType.KNIT;
 };
 
+type GridAdapterInput = {
+  matrix: GridCellState[][];
+  castOnMode: "flat" | "round";
+  cellSize: number;
+};
+
 type GridToStore = {
   grid: GridEditorState;
   graph: GraphSnapshot;
 };
 
-export const gridAdapter: EditorAdapter<GlobalEditorState, { matrix: GridCellState[][] }, GridCellState[][], GridToStore> = {
+export const gridAdapter: EditorAdapter<GlobalEditorState, { matrix: GridCellState[][]; castOnMode: "flat" | "round"; cellSize: number }, GridAdapterInput, GridToStore> = {
   fromStore(state: GlobalEditorState) {
     const gridState = state.editors.grid;
     const hasStoredCells = gridState.cells.length > 0;
@@ -163,24 +177,32 @@ export const gridAdapter: EditorAdapter<GlobalEditorState, { matrix: GridCellSta
     if (state.graph.nodes.length > 0 && (!hasStoredCells || state.sourceEditor !== EditorType.GRID)) {
       return {
         matrix: matrixFromSnapshot(state.graph),
+        castOnMode: gridState.castOnMode,
+        cellSize: gridState.cellSize,
       };
     }
 
     if (hasStoredCells) {
       return {
         matrix: toMatrix(gridState),
+        castOnMode: gridState.castOnMode,
+        cellSize: gridState.cellSize,
       };
     }
 
     return {
       matrix: defaultMatrix(),
+      castOnMode: gridState.castOnMode,
+      cellSize: gridState.cellSize,
     };
   },
-  createSnapshot(matrix: GridCellState[][]) {
+  createSnapshot(input: GridAdapterInput) {
+    const { matrix, castOnMode } = input;
+    KnitNode.idCounter = 0;
     const graph = new KnitGraph();
     const width = matrix[0]?.length ?? 0;
 
-    graph.state.cast_on(width);
+    graph.state.cast_on(width, castOnMode === "flat" ? KnitMode.FLAT : KnitMode.ROUND);
     matrix.forEach((row) => {
       let runType: string | null = null;
       let runColor: string | null = null;
@@ -219,9 +241,13 @@ export const gridAdapter: EditorAdapter<GlobalEditorState, { matrix: GridCellSta
 
     return graphToSnapshot(graph);
   },
-  toStore(matrix: GridCellState[][]) {
-    const snapshot = this.createSnapshot(matrix);
-    const grid = toFlat(matrix);
+  toStore(input: GridAdapterInput) {
+    const snapshot = this.createSnapshot(input);
+    const grid = {
+      ...toFlat(input.matrix),
+      castOnMode: input.castOnMode,
+      cellSize: input.cellSize,
+    };
     return {
       grid,
       graph: snapshot,

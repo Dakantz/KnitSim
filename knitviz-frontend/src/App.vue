@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { RouterLink, RouterView } from "vue-router";
+import { ROUTE_PATHS } from "@/constants/routes";
 </script>
 
 <template>
@@ -9,7 +10,7 @@ import { RouterLink, RouterView } from "vue-router";
       <div class="header-nav">
         <nav>
           <RouterLink to="/">Home</RouterLink>
-          <RouterLink to="/viz">Knitting</RouterLink>
+          <RouterLink :to="ROUTE_PATHS.VIZ">Knitting</RouterLink>
         </nav>
       </div>
     </header>

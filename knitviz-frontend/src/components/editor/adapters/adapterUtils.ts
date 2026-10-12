@@ -1,7 +1,8 @@
-import { KnitGraph } from "@/knitgraph";
+import { KnitGraph, KnitNode } from "@/knitgraph";
 import { graphToSnapshot, type GraphSnapshot } from "@/knitgraph/snapshot";
 
 export const executeCodeToSnapshot = (code: string): GraphSnapshot => {
+  KnitNode.idCounter = 0;
   const graph = new KnitGraph();
   graph.execute(code);
   return graphToSnapshot(graph);

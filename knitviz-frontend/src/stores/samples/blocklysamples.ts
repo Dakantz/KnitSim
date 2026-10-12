@@ -36,83 +36,74 @@ const clone = <T>(value: T): T => {
 };
 
 const samplePresets = {
-  repeatWithKnit: {
-    kind: "block",
-    type: "knit_repeat",
-    fields: {
-      TIMES: 3,
-    },
-    inputs: {
-      DO: {
-        block: {
-          type: "knit_knit_color",
-          fields: {
-            STITCHES: 4,
-            COLOR: "#ff0000",
-          },
-        },
-      },
-    },
-  },
   stripedPattern: {
     kind: "block",
-    type: "knit_row",
-    inputs: {
-      DO: {
-        block: {
-          type: "knit_knit_color",
-          fields: {
-            STITCHES: 24,
-            COLOR: "#ffff00",
-          },
-        },
-      },
+    type: "knit_cast_on",
+    fields: {
+      STITCHES: 24,
+      MODE: "FLAT",
     },
     next: {
       block: {
-        type: "knit_repeat",
-        fields: {
-          TIMES: 10,
-        },
+        type: "knit_row",
         inputs: {
           DO: {
             block: {
-              type: "knit_row",
-              inputs: {
-                DO: {
-                  block: {
-                    type: "knit_knit_color",
-                    fields: {
-                      STITCHES: 6,
-                      COLOR: "#0000ff",
-                    },
-                    next: {
+              type: "knit_knit_color",
+              fields: {
+                STITCHES: 24,
+                COLOR: "#ffff00",
+              },
+            },
+          },
+        },
+        next: {
+          block: {
+            type: "knit_repeat",
+            fields: {
+              TIMES: 10,
+            },
+            inputs: {
+              DO: {
+                block: {
+                  type: "knit_row",
+                  inputs: {
+                    DO: {
                       block: {
-                        type: "knit_purl_color",
+                        type: "knit_knit_color",
                         fields: {
-                          STITCHES: 4,
-                          COLOR: "#ff0000",
+                          STITCHES: 6,
+                          COLOR: "#0000ff",
                         },
                         next: {
                           block: {
-                            type: "knit_knit_color",
+                            type: "knit_purl_color",
                             fields: {
                               STITCHES: 4,
-                              COLOR: "#0000ff",
+                              COLOR: "#ff0000",
                             },
                             next: {
                               block: {
-                                type: "knit_purl_color",
+                                type: "knit_knit_color",
                                 fields: {
                                   STITCHES: 4,
-                                  COLOR: "#ff0000",
+                                  COLOR: "#0000ff",
                                 },
                                 next: {
                                   block: {
-                                    type: "knit_knit_color",
+                                    type: "knit_purl_color",
                                     fields: {
-                                      STITCHES: 6,
-                                      COLOR: "#0000ff",
+                                      STITCHES: 4,
+                                      COLOR: "#ff0000",
+                                    },
+                                    next: {
+                                      block: {
+                                        type: "knit_knit_color",
+                                        fields: {
+                                          STITCHES: 6,
+                                          COLOR: "#0000ff",
+                                        },
+                                      },
                                     },
                                   },
                                 },
@@ -126,18 +117,18 @@ const samplePresets = {
                 },
               },
             },
-          },
-        },
-        next: {
-          block: {
-            type: "knit_row",
-            inputs: {
-              DO: {
-                block: {
-                  type: "knit_knit_color",
-                  fields: {
-                    STITCHES: 24,
-                    COLOR: "#ffff00",
+            next: {
+              block: {
+                type: "knit_row",
+                inputs: {
+                  DO: {
+                    block: {
+                      type: "knit_knit_color",
+                      fields: {
+                        STITCHES: 24,
+                        COLOR: "#ffff00",
+                      },
+                    },
                   },
                 },
               },
@@ -311,15 +302,6 @@ const toWorkspaceBlock = (presetBlock: Record<string, unknown>, id: string) => {
 };
 
 const blocklySampleMap: Record<string, BlocklySample> = {
-  "Repeat With Knit": {
-    presetBlock: samplePresets.repeatWithKnit,
-    workspace: {
-      blocks: {
-        languageVersion: 0,
-        blocks: [toWorkspaceBlock(samplePresets.repeatWithKnit, "repeat-with-knit")],
-      },
-    },
-  },
   "Striped Pattern": {
     presetBlock: samplePresets.stripedPattern,
     workspace: {

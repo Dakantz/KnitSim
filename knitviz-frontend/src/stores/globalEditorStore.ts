@@ -37,6 +37,8 @@ export const useGlobalEditorStore = defineStore("globalEditor", () => {
         rows: DEFAULT_GRID_ROWS,
         cols: DEFAULT_GRID_COLS,
         cells: [],
+        castOnMode: "round",
+        cellSize: 20,
       },
       visual: {
         workspaceJson: "",

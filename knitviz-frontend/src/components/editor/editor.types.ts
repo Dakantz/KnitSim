@@ -38,6 +38,8 @@ export type GridEditorState = {
   rows: number;
   cols: number;
   cells: GridCellState[];
+  castOnMode: "flat" | "round";
+  cellSize: number;
 };
 
 export type VisualEditorState = {

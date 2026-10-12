@@ -38,6 +38,7 @@ export class KnitNode {
   col_number: number = 0;
   static idCounter: number = 0;
   type: KnitNodeType;
+  yarn_over: boolean = false;
   yarnSpec: YarnSpec;
   start_of_row: boolean = false;
   side: KnitSide = KnitSide.RIGHT;
@@ -51,7 +52,7 @@ export class KnitNode {
   ) {
     this.yarnSpec = yarnSpec;
     this.type = type;
-    this.id = id || KnitNode.idCounter++;
+    this.id = id ?? KnitNode.idCounter++;
     this.start_of_row = start_row;
     this.side = side;
   }
@@ -159,6 +160,9 @@ export class KnittingState {
           traversal = [{ dir: KnitEdgeDirection.COLUMN, in: true }];
         }
         if (procedal == KnitNodeType.YARN_OVER) {
+          // set as type for knit construction
+          node.type = procedal // save type, then
+          node.yarn_over = true; // doesn't seem to carry on to initGraphWASM for some reason
           console.log("yarn over", node, this.previous_node);
           traversal = [
             { dir: KnitEdgeDirection.COLUMN, in: true },

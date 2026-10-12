@@ -1,6 +1,6 @@
 import * as d3 from "d3";
 import * as THREE from "three";
-import { KnitEdge, KnitEdgeDirection, KnitGraph, KnitNode, KnitNodeType, KnitSide } from "..";
+import { KnitEdge, KnitEdgeDirection, KnitGraph, KnitMode, KnitNode, KnitNodeType, KnitSide, KnittingState } from "..";
 import { OrbitControls } from "three/examples/jsm/Addons.js";
 import { fromVec3, toVec3 } from "../helpers";
 import * as mjs from "mathjs";
@@ -10,8 +10,6 @@ import KnitSimLib from "../sim/knitsim-lib";
 import { toRaw } from "vue";
 import { KnitGraph3D } from "./graph";
 import type { KnitNode3D } from "./node";
-import type { WorkerNodeState } from "../workerProtocol";
-import type { GraphNodeSnapshot } from "../snapshot";
 // 3D circle packing based upon https://observablehq.com/@analyzer2004/3d-circle-packing
 // expanded with Topic links and fixed height of nodes (TODO)
 export let KnitSimModule: MainModule = null;
@@ -40,6 +38,9 @@ export class PatternViz3D {
   scene: THREE.Scene = null;
   renderer: THREE.Renderer = null;
   raycaster = new THREE.Raycaster();
+  inst_nodemesh: THREE.InstancedMesh = null;
+  inst_knitmesh: THREE.InstancedMesh = null;
+  inst_tubemesh: THREE.InstancedMesh = null;
   dimensions = {
     width: 100,
     height: 20,
@@ -53,6 +54,7 @@ export class PatternViz3D {
     offset_purl: 0.4,
     offset_knit: -0.3,
     yarn_thickness: 0.03,
+    loop_width: 0.20
   };
 
   pool = {
@@ -76,6 +78,7 @@ export class PatternViz3D {
   isDrawingMode = false;
   activeDrawColor = "#000000";
   isPainting = false;
+  hovered_node: KnitNode3D | null = null;
 
   private pointerMoveHandler = (event: MouseEvent) => this.onPointerMove(event);
   private clickHandler = (event: MouseEvent) => this.updateClickedNode(event);
@@ -92,7 +95,18 @@ export class PatternViz3D {
     this.init();
   }
   stepSim(time: number) {
-    return this.graph.step(time);
+    let accumulated_movement = this.graph.step(time);
+    for (const node_id in this.graph.nodes) {
+      const node = this.graph.nodes[node_id];
+      let sphere_matrix = new THREE.Matrix4().makeTranslation(node.position.x, node.position.y, node.position.z)
+      this.inst_nodemesh.setMatrixAt(node.id, sphere_matrix);
+      if (node.instanced) {
+        this.updateInstancedMeshes(node);
+      }
+      this.inst_nodemesh.instanceMatrix.needsUpdate = true;
+    }
+
+    return accumulated_movement;
   }
   private initWasm() {
     this.graph.initGraphWASM({
@@ -102,8 +116,9 @@ export class PatternViz3D {
       offset_purl: this.knit_dimensions.offset_purl,
       offset_knit: this.knit_dimensions.offset_knit,
       yarn_thickness: this.knit_dimensions.yarn_thickness,
+      loop_width: this.knit_dimensions.loop_width,
       up_vector: new KnitSimModule.Vector3f(1, 0, 0),
-      right_vector: new KnitSimModule.Vector3f(0, 0, 1),
+      right_vector: new KnitSimModule.Vector3f(0, 0, 1)
     });
   }
   private initPool() {
@@ -115,22 +130,228 @@ export class PatternViz3D {
       });
     }
   }
+
+  private constructTemplateKnit(loop_width: number): Array<THREE.Vector3> {
+
+    let knit_path_arr = []
+    // connection to prev node
+    // knit_path_arr.push(new THREE.Vector3(0.5*0.5, 0, 0));
+    knit_path_arr.push(new THREE.Vector3(0.6*loop_width, 0, 0));
+
+    // loop
+    knit_path_arr.push(new THREE.Vector3(loop_width, -0.9, 0.1));
+    knit_path_arr.push(new THREE.Vector3(0.7*loop_width, -1.1, -0.1));
+    knit_path_arr.push(new THREE.Vector3(-0.7*loop_width, -1.1, -0.1));
+    knit_path_arr.push(new THREE.Vector3(-loop_width, -0.9, 0.1));
+    // connection to next node
+    knit_path_arr.push(new THREE.Vector3(-0.6*loop_width, 0, 0));
+    // knit_path_arr.push(new THREE.Vector3(-0.5*0.5, 0, 0));
+
+    return knit_path_arr;
+  }
+
+  private initInstancedMeshes() {
+
+    // init instanced node sphere mesh
+    const sphereGeometry = new THREE.SphereGeometry(0.1);
+    // let sphereMaterial = this.pool.sphere_material[KnitSide.RIGHT];
+    let sphereMaterial = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.7,
+      });
+    this.inst_nodemesh = new THREE.InstancedMesh(sphereGeometry, sphereMaterial, Object.keys(this.graph.nodes).length)
+
+    // init tube connection between stitches
+    let tube_path_arr = []
+    tube_path_arr.push(new THREE.Vector3(0, 0, 0));
+    tube_path_arr.push(new THREE.Vector3(0.5, 0.05, 0));
+    tube_path_arr.push(new THREE.Vector3(1, 0, 0));
+
+    let curve_tube = new THREE.CatmullRomCurve3(tube_path_arr);
+
+    const tube_geometry = new THREE.TubeGeometry(
+        curve_tube,
+        tube_path_arr.length * 8,
+        1 * this.knit_dimensions.yarn_thickness,
+        6,
+        false,
+      );
+      let tube_material =
+        new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+    this.inst_tubemesh = new THREE.InstancedMesh(tube_geometry, tube_material, Object.keys(this.graph.nodes).length)
+
+
+    // init instanced basic knit/purl mesh
+    let knit_path_arr = this.constructTemplateKnit(this.graph.cfg.loop_width)
+
+    let curve_stitch = new THREE.CatmullRomCurve3(knit_path_arr);
+
+    const stitch_geometry = new THREE.TubeGeometry(
+        curve_stitch,
+        knit_path_arr.length * 8,
+        1 * this.knit_dimensions.yarn_thickness,
+        6,
+        false,
+      );
+      let stitch_material =
+        new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+      this.inst_knitmesh = new THREE.InstancedMesh(stitch_geometry, stitch_material, Object.keys(this.graph.nodes).length);
+
+    this.scene.add(this.inst_nodemesh);
+    this.scene.add(this.inst_tubemesh);
+    this.scene.add(this.inst_knitmesh);
+
+  }
+
+  updateInstancedMeshes(node : KnitNode3D) {
+
+    let knit_matrix = new THREE.Matrix4();
+    let tube_matrix = new THREE.Matrix4();
+    
+    let transform_list = this.graph.graph_wasm.knitPath(node.id);
+    let transform_array = new Array(transform_list.size()).fill(0).map((_, id) => {
+      let vec = transform_list.get(id);
+      return new THREE.Vector3(vec.x, vec.y, vec.z);
+    });
+
+    // Some stitches (e.g., cast-on/degenerated paths) can yield incomplete paths.
+    // Skip instanced transform updates for those nodes instead.
+    if (!transform_array || transform_array.length < 5) {
+      return null;
+    }
+
+    for (const vec of transform_array) {
+      if (!vec) {
+        return null;
+      }
+    }
+
+    knit_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0]));
+
+    let rot_quat = new THREE.Quaternion();
+    let tmp = new THREE.Vector3();
+
+    if(this.graph.graph_wasm.getNode(node.id).mode.value == 0) { // if ROUND KnitModeC
+      // rotate facing centre
+      tmp.copy(transform_array[2]).normalize();
+
+      if(node.type == KnitNodeType.PURL) {
+        rot_quat.setFromUnitVectors(new THREE.Vector3(-1, 0, 0), tmp);
+      }
+      else {
+        // apply quaternion rotation to matrix
+        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
+      }
+      rot_quat.z = 0;
+      knit_matrix.multiply(new THREE.Matrix4().makeRotationFromQuaternion(rot_quat));
+
+      // shearing
+      tmp.copy(transform_array[3]);
+      rot_quat.invert();
+      tmp.applyQuaternion(rot_quat);
+      let yx_shear = -tmp.x;
+      let yz_shear = -tmp.z;
+
+      knit_matrix.multiply(new THREE.Matrix4().makeShear(0, 0, yx_shear, yz_shear, 0, 0));
+
+    } else { // if FLAT KnitModeC
+      // rotate if PURL
+      if(node.type == KnitNodeType.PURL) {
+        // apply simple rotation to matrix
+        knit_matrix.multiply(new THREE.Matrix4().makeRotationY(Math.PI));
+      }
+
+      // shearing
+      let yx_shear = -transform_array[3].x;
+      let yz_shear = -transform_array[3].z;
+      if  (node.type == KnitNodeType.PURL) { // invert shearing because previously rotated
+        yx_shear = -yx_shear;
+        yz_shear = -yz_shear;
+      }
+      knit_matrix.multiply(new THREE.Matrix4().makeShear(0, 0, yx_shear, yz_shear, 0, 0));
+    }
+
+    this.inst_knitmesh.setMatrixAt(node.id, knit_matrix);
+    this.inst_knitmesh.instanceMatrix.needsUpdate = true;
+
+    // yarn color change
+      this.inst_knitmesh.setColorAt(node.id, new THREE.Color(node.yarnSpec.color));
+      this.inst_knitmesh.instanceColor.needsUpdate = true;
+
+
+    // tube connection
+    tmp.copy(transform_array[4]).normalize();
+    let tmp2 = new THREE.Vector3().copy(tmp).multiplyScalar(0.6*this.graph.cfg.loop_width);
+
+    if(this.graph.graph_wasm.getNode(node.id).mode.value == 0) { // if ROUND KnitModeC
+      let tmp3 = new THREE.Vector3().copy(node.normal).multiplyScalar(0.02);
+      tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(tmp2).add(tmp3)));
+      tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[4].length() - tmp2.length()*2, 1, 1));
+      rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
+      // rot_quat.w = rot_quat.w*0.75;
+    } else { // if FLAT KnitModeC
+      if(this.graph.graph_wasm.getNode(node.id+1).start_of_row) {
+        if (node.position.x >= 0) {
+          tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(new THREE.Vector3(0.6*this.graph.cfg.loop_width, 0, 0))));
+        } else {
+          tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].sub(new THREE.Vector3(0.6*this.graph.cfg.loop_width, 0, 0))));
+        }
+        tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[3].length() - tmp2.length()*2, 1, 1));
+        tmp.copy(transform_array[3]).normalize();
+        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
+
+      } else if (node.start_of_row) {
+        tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(tmp2)));
+        tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[4].length() - tmp2.length()*2, 1, 1));
+        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
+      } else {
+        tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(tmp2)));
+        tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[4].length() - tmp2.length()*2, 1, 1));
+        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
+        rot_quat.w = rot_quat.w*0.5;
+      }
+    }
+    tube_matrix.multiply(new THREE.Matrix4().makeRotationFromQuaternion(rot_quat));
+    this.inst_tubemesh.setMatrixAt(node.id, tube_matrix);
+    this.inst_tubemesh.instanceMatrix.needsUpdate = true;
+
+    this.inst_tubemesh.setColorAt(node.id, new THREE.Color(node.yarnSpec.color));
+    this.inst_tubemesh.instanceColor.needsUpdate = true;
+
+    // check for increase
+    if (transform_array.length > 6) return transform_array.slice(5, -1);
+    return null;
+  }
+
   computeKnits() {
     this.initWasm();
     this.initPool();
     this.graph.computeHeuristics();
+    this.initInstancedMeshes();
     console.log("Computed graph", this.graph);
     let id = 0;
+    let sphere_matrix = new THREE.Matrix4();
+    let leftover_path = null;
     for (const node_id in this.graph.nodes) {
       const node = this.graph.nodes[node_id];
-      const sphereGeometry = new THREE.SphereGeometry(node.start_of_row ? 0.3 : 0.1);
-      // sphereGeometry.translate(node.position.x, node.position.y, node.position.z)
-      const sphereMaterial = this.pool.sphere_material[node.side];
-      node.node_sphere_mesh = new THREE.Mesh(sphereGeometry, sphereMaterial);
-      node.node_sphere_mesh.position.set(node.position.x, node.position.y, node.position.z);
-      node.node_sphere_mesh.visible = this.show_nodes;
-      this.scene.add(node.node_sphere_mesh);
-      node.node_sphere_mesh.name = node.id.toString();
+
+      // modify sphere instance matrix
+      this.inst_nodemesh.setColorAt(node.id, this.pool.sphere_material[node.side].color);
+
+      sphere_matrix.setPosition(node.position.x, node.position.y, node.position.z);
+      if (node.start_of_row)
+      {
+        sphere_matrix.scale(new THREE.Vector3(3, 3, 3));
+      }
+
+      this.inst_nodemesh.setMatrixAt(node.id, sphere_matrix);
+
+      if (node.start_of_row)
+      {
+        sphere_matrix.scale(new THREE.Vector3(1/3, 1/3, 1/3));
+      }
+
       for (let edges of this.graph.outgoing(node)) {
         let to = this.graph.nodes[edges.to];
         let dir = to.position.clone().sub(node.position);
@@ -144,6 +365,8 @@ export class PatternViz3D {
         this.scene.add(outgoing_helper);
         node.outgoing_helpers.push(outgoing_helper);
       }
+      this.inst_nodemesh.visible = this.show_nodes;
+
 
       node.normal_helper = new THREE.ArrowHelper(node.normal, node.position, 1, 0xff0000);
       node.normal_helper.visible = this.show_normals;
@@ -151,232 +374,71 @@ export class PatternViz3D {
       node.force_helper = new THREE.ArrowHelper(node.force, node.position, 1, 0x00ff00);
       node.force_helper.visible = this.show_forces;
       this.scene.add(node.force_helper);
-      // impose order on points by projecting them onto the plane and sorting them, first one is the 'reference' for the coordinate system
-      let knit_path = this.graph.graph_wasm.knitPath(node.id);
-      let knit_path_arr = new Array(knit_path.size()).fill(0).map((_, id) => {
-        let vec = knit_path.get(id);
-        return new THREE.Vector3(vec.x, vec.y, vec.z);
-      });
 
-      let curve = new THREE.CatmullRomCurve3(knit_path_arr, true);
+      leftover_path = null;
+      if(node.instanced) {
+        leftover_path = this.updateInstancedMeshes(node);
+      }
+      // console.log(leftover_path);
+      if(!node.instanced || leftover_path != null) { // if not instanced or increase, make new mesh
 
-      let geometry = new THREE.TubeGeometry(
-        curve,
-        knit_path_arr.length * 8,
-        node.yarnSpec.weight * this.knit_dimensions.yarn_thickness,
-        6,
-        true,
-      );
-      let material =
-        this.pool.yarn_material[node.yarnSpec.color] ||
-        new THREE.MeshBasicMaterial({ color: node.yarnSpec.color, side: THREE.DoubleSide });
-      let mesh = new THREE.Mesh(geometry, material);
 
-      node.curve = curve;
-      node.yarn_geometry = geometry;
-      node.material = material;
-      node.mesh = mesh;
-      this.scene.add(mesh);
+        let knit_path = null
+        let knit_path_arr = null
+        if(leftover_path == null) {
+
+          // make instanced mesh at this node invisible, IF NOT increase
+          this.inst_knitmesh.setMatrixAt(node.id, new THREE.Matrix4().scale(new THREE.Vector3(0, 0, 0)));
+          this.inst_knitmesh.instanceMatrix.needsUpdate = true;
+          this.inst_tubemesh.setMatrixAt(node.id, new THREE.Matrix4().scale(new THREE.Vector3(0, 0, 0)));
+          this.inst_tubemesh.instanceMatrix.needsUpdate = true;
+
+          // impose order on points by projecting them onto the plane and sorting them, first one is the 'reference' for the coordinate system
+          knit_path = this.graph.graph_wasm.knitPath(node.id);
+          knit_path_arr = new Array(knit_path.size()).fill(0).map((_, id) => {
+            let vec = knit_path.get(id);
+            return new THREE.Vector3(vec.x, vec.y, vec.z);
+          });
+        } else {
+          knit_path_arr = leftover_path;
+        }
+
+
+        let curve = new THREE.CatmullRomCurve3(knit_path_arr);
+
+        // yarn geometry
+        let geometry = new THREE.TubeGeometry(
+          curve,
+          knit_path_arr.length * 8,
+          node.yarnSpec.weight * this.knit_dimensions.yarn_thickness,
+          6,
+          false,
+        );
+
+        let  material =
+          this.pool.yarn_material[node.yarnSpec.color] ||
+          new THREE.MeshBasicMaterial({ color: node.yarnSpec.color, side: THREE.DoubleSide });
+
+
+        let mesh = new THREE.Mesh(geometry, material);
+
+        node.curve = curve;
+        node.yarn_geometry = geometry;
+        node.material = material;
+        node.mesh = mesh;
+        this.scene.add(mesh);
 
       this.pool.yarn_material[node.yarnSpec.color] = material;
       id++;
-      // this.scene.add(mesh)
-      // if (id > 10) {
-      //     break
-      // }
-      // console.log("Computed node", node, "with neighbours", sorted_neighbours, "and curve", curve, "and normal", normal)
     }
   }
 
-  // Aligned from "computeKnits" above
-  // This is highly experimental and just a test to update the Nodes with the webworker sim results
-  updateNodes(nodeStates: WorkerNodeState[]) {
-    const stateById = new Map(nodeStates.map((nodeState) => [nodeState.id, nodeState]));
+    // this.inst_nodemesh.instanceColor.needsUpdate = true;
+    this.inst_nodemesh.instanceMatrix.needsUpdate = true;
 
-    for (const nodeId in this.graph.nodes) {
-      const node = this.graph.nodes[nodeId];
-      const nodeState = stateById.get(node.id);
-      if (!nodeState) {
-        continue;
-      }
-
-      node.position.set(nodeState.position.x, nodeState.position.y, nodeState.position.z);
-      node.normal.set(nodeState.normal.x, nodeState.normal.y, nodeState.normal.z);
-      node.force.set(nodeState.force.x, nodeState.force.y, nodeState.force.z);
-
-      const knitPathPoints = nodeState.knitPath.map((vec) => new THREE.Vector3(vec.x, vec.y, vec.z));
-      if (knitPathPoints.length === 0) {
-        continue;
-      }
-
-      if (!node.node_sphere_mesh) { // generation
-        const sphereGeometry = new THREE.SphereGeometry(node.start_of_row ? 0.3 : 0.1);
-        const sphereMaterial = this.pool.sphere_material[node.side];
-        node.node_sphere_mesh = new THREE.Mesh(sphereGeometry, sphereMaterial);
-        node.node_sphere_mesh.position.set(node.position.x, node.position.y, node.position.z);
-        node.node_sphere_mesh.visible = this.show_nodes;
-        node.node_sphere_mesh.name = node.id.toString();
-        this.scene.add(node.node_sphere_mesh);
-
-        node.normal_helper = new THREE.ArrowHelper(node.normal, node.position, 1, 0xff0000);
-        node.normal_helper.visible = this.show_normals;
-        this.scene.add(node.normal_helper);
-
-        node.force_helper = new THREE.ArrowHelper(node.force, node.position, 1, 0x00ff00);
-        node.force_helper.visible = this.show_forces;
-        this.scene.add(node.force_helper);
-
-        node.curve = new THREE.CatmullRomCurve3(knitPathPoints, true);
-        node.yarn_geometry = new THREE.TubeGeometry(
-          node.curve,
-          knitPathPoints.length * 8,
-          node.yarnSpec.weight * this.knit_dimensions.yarn_thickness,
-          6,
-          true,
-        );
-
-        node.material =
-          this.pool.yarn_material[node.yarnSpec.color] ||
-          new THREE.MeshBasicMaterial({ color: node.yarnSpec.color, side: THREE.DoubleSide });
-        node.mesh = new THREE.Mesh(node.yarn_geometry, node.material);
-        this.scene.add(node.mesh);
-        this.pool.yarn_material[node.yarnSpec.color] = node.material;
-
-        for (const edge of this.graph.outgoing(node)) {
-          const to = this.graph.nodes[edge.to];
-          if (!to) {
-            continue;
-          }
-
-          const dir = to.position.clone().sub(node.position);
-          const length = Math.max(1e-6, dir.length());
-          const outgoingHelper = new THREE.ArrowHelper(dir.clone().divideScalar(length), node.position, length, 0xffff00);
-          outgoingHelper.visible = this.show_edges;
-          this.scene.add(outgoingHelper);
-          node.outgoing_helpers.push(outgoingHelper);
-        }
-      } else { // simulation update
-        node.curve.points = knitPathPoints;
-        node.yarn_geometry.dispose();
-        node.yarn_geometry = new THREE.TubeGeometry(
-          node.curve,
-          knitPathPoints.length * 8,
-          node.yarnSpec.weight * this.knit_dimensions.yarn_thickness,
-          6,
-          true,
-        );
-        node.mesh.geometry = node.yarn_geometry;
-
-        node.node_sphere_mesh.position.set(node.position.x, node.position.y, node.position.z);
-        node.node_sphere_mesh.updateMatrix();
-
-        node.normal_helper.position.set(node.position.x, node.position.y, node.position.z);
-        node.normal_helper.setDirection(node.normal);
-        node.normal_helper.updateMatrix();
-
-        node.force_helper.position.set(node.position.x, node.position.y, node.position.z);
-        node.force_helper.setDirection(node.force);
-        node.force_helper.updateMatrix();
-      }
-    }
-
-    for (const nodeId in this.graph.nodes) {
-      const node = this.graph.nodes[nodeId];
-      const outgoing = this.graph.outgoing(node);
-      for (let i = 0; i < node.outgoing_helpers.length; i++) {
-        const helper = node.outgoing_helpers[i];
-        if (!helper) {
-          continue;
-        }
-
-        const edge = outgoing[i];
-        if (!edge) {
-          continue;
-        }
-
-        const to = this.graph.nodes[edge.to];
-        if (!to) {
-          continue;
-        }
-
-        const dir = to.position.clone().sub(node.position);
-        const length = Math.max(1e-6, dir.length());
-        helper.setDirection(dir.clone().divideScalar(length));
-        helper.setLength(length);
-        helper.position.set(node.position.x, node.position.y, node.position.z);
-        helper.updateMatrix();
-      }
-    }
-  }
-
-  applyNodeDrafts(snapshots: GraphNodeSnapshot[]) {
-    if (snapshots.length === 0) {
-      return;
-    }
-
-    let hasChanges = false;
-
-    for (const snapshot of snapshots) {
-      const node = this.graph.nodes[snapshot.id];
-      if (!node) {
-        continue;
-      }
-
-      if (node.yarnSpec.color !== snapshot.color) {
-        node.yarnSpec.color = snapshot.color;
-        const material =
-          this.pool.yarn_material[snapshot.color] ||
-          new THREE.MeshBasicMaterial({ color: snapshot.color, side: THREE.DoubleSide });
-        node.material = material;
-        if (node.mesh) {
-          node.mesh.material = material;
-        }
-        this.pool.yarn_material[snapshot.color] = material;
-        hasChanges = true;
-      }
-
-      if (node.yarnSpec.weight !== snapshot.weight) {
-        node.yarnSpec.weight = snapshot.weight;
-        hasChanges = true;
-      }
-
-      if (node.type !== snapshot.type) {
-        node.type = snapshot.type;
-        hasChanges = true;
-      }
-
-      if (node.side !== snapshot.side) {
-        node.side = snapshot.side;
-        if (node.node_sphere_mesh && this.highlighted_node?.id !== node.id) {
-          node.node_sphere_mesh.material = this.pool.sphere_material[node.side];
-        }
-        hasChanges = true;
-      }
-
-      if (node.line_number !== snapshot.lineNumber) {
-        node.line_number = snapshot.lineNumber;
-        hasChanges = true;
-      }
-
-      if (node.row_number !== snapshot.rowNumber) {
-        node.row_number = snapshot.rowNumber;
-        hasChanges = true;
-      }
-
-      if (node.col_number !== snapshot.colNumber) {
-        node.col_number = snapshot.colNumber;
-        hasChanges = true;
-      }
-
-      if (node.start_of_row !== snapshot.startOfRow) {
-        node.start_of_row = snapshot.startOfRow;
-        hasChanges = true;
-      }
-    }
-
-    if (hasChanges) {
-      this.render();
-    }
+    // let color = new THREE.Color();
+    // this.inst_nodemesh.getColorAt(25, color);
+    // console.log("Color at id ", 25, " ", color);
   }
 
   init() {
@@ -393,6 +455,7 @@ export class PatternViz3D {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     this.renderer.setSize(this.width, this.height);
     this.three_div.appendChild(this.renderer.domElement);
+
 
     this.camera = new THREE.PerspectiveCamera(75, this.width / this.height, 0.2, 1500);
     this.camera.aspect = this.width / this.height;
@@ -434,9 +497,25 @@ export class PatternViz3D {
     controls.update();
     this.controls = controls;
     this.renderer.render(this.scene, this.camera);
+
+    // let counter = 0;
+    // let sum = 0;
+
     (this.renderer as any).setAnimationLoop(() => {
       this.controls?.update();
+      // let startTime = performance.now();
       this.render();
+      // let endTime = performance.now();
+      // let time = endTime-startTime;
+      // counter++;
+      // sum += endTime-startTime;
+      // if (counter == 100) {
+      //   counter = 0;
+      //   sum = sum / 100;
+      //   console.log(sum);
+      // }
+
+      // console.log(time);
     });
   }
   render() {
@@ -464,7 +543,7 @@ export class PatternViz3D {
       let bounds = this.renderer.domElement.getBoundingClientRect();
       for (let i = 0; i < row_nodes.length; i++) {
         let node = row_nodes[i];
-        node.highlightPreRender(this, node.id == this.highlighted_node.id ? 0xff00ff : 0x00ffff);
+        //node.highlightPreRender(this, node.id == this.highlighted_node.id ? 0xff00ff : 0x00ffff);
         let vector = node.position.clone().project(this.camera);
         let x = bounds.x + (vector.x * 0.5 + 0.5) * bounds.width;
         let y = bounds.y + (vector.y * -0.5 + 0.5) * bounds.height;
@@ -474,20 +553,26 @@ export class PatternViz3D {
         };
       }
 
-      // let neighbours = this.graph.graph_wasm.edgesOf(node_c)
-      // for (let i = 0; i < neighbours.size(); i++) {
-      //     let edge = neighbours.get(i)
-      //     let to = this.graph.nodes[edge.to]
-      //     let from = this.graph.nodes[edge.from]
-      //     if (edge.from == this.highlighted_node.id) {
-      //         to.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      //         to.node_sphere_mesh.visible = true
-      //     } else {
-      //         from.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      //         from.node_sphere_mesh.visible = true
-      //     }
+      let neighbours = this.graph.graph_wasm.edgesOf(node_c)
+      for (let i = 0; i < neighbours.size(); i++) {
+          let edge = neighbours.get(i)
+          let to = this.graph.nodes[edge.to]
+          let from = this.graph.nodes[edge.from]
+          if (edge.from == this.highlighted_node.id) {
+              // to.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xffffff });
+              // to.node_sphere_mesh.visible = true
+              // this.inst_nodemesh.setColorAt(edge.to, new THREE.Color(0xffffff ));
+              // this.inst_nodemesh.visible = this.show_nodes;
+              // this.inst_nodemesh.instanceColor.needsUpdate = true;
+          } else {
+              // from.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xffffff });
+              // from.node_sphere_mesh.visible = true;
+              // this.inst_nodemesh.setColorAt(edge.from, new THREE.Color(0xffffff ));
+              // this.inst_nodemesh.visible = this.show_nodes;
+              // this.inst_nodemesh.instanceColor.needsUpdate = true;
+          }
 
-      // }
+      }
     }
 
     d3.select(this.three_div)
@@ -526,8 +611,8 @@ export class PatternViz3D {
     this.renderer.render(this.scene, this.camera);
   }
 
-  highlightNode(node: KnitNode3D) {
-    if (!node || !node.node_sphere_mesh) {
+  highlightNode(node: KnitNode3D | null) {
+    if (!this.inst_nodemesh) {
       return;
     }
     if (node.id != this.highlighted_node?.id) {
@@ -537,58 +622,76 @@ export class PatternViz3D {
         listener(node);
       }
     }
-    if (this.highlighted_node?.node_sphere_mesh) {
-      this.highlighted_node.node_sphere_mesh.material = this.pool.sphere_material[this.highlighted_node.side];
-      
-      const sphereGeometry = new THREE.SphereGeometry(0.1);
-      this.highlighted_node.node_sphere_mesh.geometry = sphereGeometry;
-      this.highlighted_node.node_sphere_mesh.visible = this.show_nodes;
+    if (this.highlighted_node) {
+      // un-highlight previous node, this.hightlighted_node is the previous selected node, when an new node (parameter: node) is selected
+      // this.highlighted_node.node_sphere_mesh.material = this.pool.sphere_material[this.highlighted_node.side];
+      var previousColor = this.pool.sphere_material[this.highlighted_node.side].color;
+      var previousSelectedNodeId = this.highlighted_node.id;
+      this.inst_nodemesh.setColorAt(previousSelectedNodeId, previousColor);
+      this.inst_nodemesh.instanceColor.needsUpdate = true;
+      // this.highlighted_node.node_sphere_mesh.visible = this.show_nodes;
+      this.inst_nodemesh.visible = this.show_nodes;
       this.highlighted_node = null;
     }
     if (node) {
       this.highlighted_node = node;
-      const sphereGeometry = new THREE.SphereGeometry(0.3);
-      node.node_sphere_mesh.geometry = sphereGeometry;
-      node.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xff00ff });
-      node.node_sphere_mesh.visible = true;
+      // node.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xff00ff });
+      this.inst_nodemesh.setColorAt(node.id, new THREE.Color(0xff00ff));
+      this.inst_nodemesh.instanceColor.needsUpdate = true; // dirty bit
+      this.inst_nodemesh.visible = true;
+      // node.node_sphere_mesh.visible = true;
     }
+
   }
 
   pointer = new THREE.Vector2();
-  onPointerMove(event: MouseEvent) {
-    if (!this.camera) {
-      return;
+  private pickNode(event: MouseEvent): KnitNode3D | null {
+    if (!this.camera || !this.renderer) {
+      return null;
     }
-    // calculate pointer position in normalized device coordinates
-    // (-1 to +1) for both components
-    if (this.three_div) {
-      let bounds = this.renderer.domElement.getBoundingClientRect();
-      this.pointer.x = ((event.clientX - bounds.x) / bounds.width) * 2 - 1;
-      this.pointer.y = -((event.clientY - bounds.y) / bounds.height) * 2 + 1;
-      // console.log("Pointer", this.pointer, event.clientX, event.clientY, bounds.x, bounds.y, bounds.width, bounds.height)
-    }
-    // calculate objects intersecting the picking ray
+
+    const bounds = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((event.clientX - bounds.x) / bounds.width) * 2 - 1;
+    this.pointer.y = -((event.clientY - bounds.y) / bounds.height) * 2 + 1;
+
     this.raycaster.setFromCamera(this.pointer, this.camera);
     const intersects = this.raycaster.intersectObjects(this.scene.children);
-    if (intersects.length > 0) {
-      const intersect = intersects.find(
-        (intersect) => intersect.object.name != undefined && intersect.object.name.length > 0,
-      );
-      if (!intersect) {
-        return;
-      }
-      const id = parseInt(intersect.object.name);
-      const node = this.graph.nodes[id];
+    if (intersects.length === 0) {
+      return null;
+    }
 
-      // Experimental: In drawing mode while painting, paint the node instead of highlighting
-      if (this.isDrawingMode && this.isPainting) {
-        this.paintNode(node);
-      } else {
-        this.highlightNode(node);
-        for (const listener of this.eventListeners.mouseover) {
-          listener(node);
-        }
+    const intersect = intersects.find(
+      (entry) => entry.object.name != undefined && entry.instanceId != undefined,
+    );
+    if (!intersect || intersect.instanceId === undefined) {
+      return null;
+    }
+
+    return this.graph.nodes[intersect.instanceId] ?? null;
+  }
+
+  onPointerMove(event: MouseEvent) {
+    const node = this.pickNode(event);
+
+    if (this.hovered_node && (!node || node.id !== this.hovered_node.id)) {
+      for (const listener of this.eventListeners.mouseout) {
+        listener(this.hovered_node);
       }
+    }
+
+    this.hovered_node = node;
+
+    if (!node) {
+      return;
+    }
+
+    if (this.isDrawingMode && this.isPainting) {
+      this.paintNode(node);
+      return;
+    }
+
+    for (const listener of this.eventListeners.mouseover) {
+      listener(node);
     }
   }
   
@@ -642,16 +745,14 @@ export class PatternViz3D {
   }
   
   updateClickedNode(event: MouseEvent) {
-    this.onPointerMove(event);
-    if (!this.highlighted_node) {
-      return;
-    }
+    const clickedNode = this.pickNode(event);
+    this.highlightNode(clickedNode);
 
     for (const listener of this.eventListeners.click) {
-      listener(this.highlighted_node);
+      listener(clickedNode);
     }
   }
-  eventListeners: Record<PatternViz3DEvents, ((node: KnitNode3D) => void)[]> = Object.keys(PatternViz3DEvents)
+  eventListeners: Record<PatternViz3DEvents, ((node: KnitNode3D | null) => void)[]> = Object.keys(PatternViz3DEvents)
     .map((event) => {
       return {
         [event]: [],
@@ -659,8 +760,8 @@ export class PatternViz3D {
     })
     .reduce((acc, curr) => {
       return { ...acc, ...curr };
-    }, {}) as Record<PatternViz3DEvents, ((node: KnitNode3D) => void)[]>;
-  on(event: PatternViz3DEvents, callback: (node: KnitNode3D) => void) {
+    }, {}) as Record<PatternViz3DEvents, ((node: KnitNode3D | null) => void)[]>;
+  on(event: PatternViz3DEvents, callback: (node: KnitNode3D | null) => void) {
     switch (event) {
       case PatternViz3DEvents.click:
         this.eventListeners.click.push(callback);
@@ -715,6 +816,7 @@ export class PatternViz3D {
       this.three_div.remove();
       this.three_div = null;
     }
+    this.hovered_node = null;
     if (this.scene) {
       this.scene.clear();
     }

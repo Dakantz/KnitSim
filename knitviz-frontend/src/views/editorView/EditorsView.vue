@@ -10,6 +10,8 @@ import NodeEditor from "@/components/editor/NodeEditor.vue";
 import VisualEditor from "@/components/editor/VisualEditor.vue";
 import VizRenderer from "@/components/editor/VizRenderer.vue";
 import Btn from "@/components/ui/Btn.vue";
+import { UI_CONFIG } from "@/constants/ui";
+import { STATUS_LABELS, BUTTON_LABELS } from "@/constants/labels";
 import { EditorType, useGlobalEditorStore } from "@/stores/globalEditorStore";
 import type { NodeDraftsById, VizStatus } from "@/components/editor/editor.types";
 
@@ -25,7 +27,6 @@ const vizRendererRef = ref<{
   cancelRun: () => void;
   toggleRun: (snapshot: typeof store.state.graph) => void;
   toggleSimulation: (timeStep: number) => void;
-  dispose: () => void;
   getStatus: () => VizStatus;
   getViz: () => PatternViz3D | null;
 } | null>(null);
@@ -47,27 +48,30 @@ const preview = reactive<VizStatus>({
 });
 
 const simulationTimeStep = ref(100);
+const toastMessage = ref("");
+const toastVisible = ref(false);
+const toastTimerId = ref<number | null>(null);
 
 const isDrawingMode = ref(false);
 const drawingColor = ref("#000000");
 const hasPendingDrafts = computed(() => Object.keys(nodeDrafts.value).length > 0);
 
 const isRunActive = computed(() => preview.isLoading || preview.isReady);
-const runLabel = computed(() => (isRunActive.value ? "Hide Preview" : "Show Preview"));
+const runLabel = computed(() => (isRunActive.value ? BUTTON_LABELS.HIDE_PREVIEW ?? 'Hide Preview' : BUTTON_LABELS.SHOW_PREVIEW ?? 'Show Preview'));
 const generateLabel = computed(() => {
   if (activeTab.value === EditorType.NODE) {
-    return "Apply Node Changes";
+    return BUTTON_LABELS.APPLY_NODE_CHANGES;
   }
 
   if (activeTab.value === EditorType.CODE) {
-    return "Generate from Code";
+    return BUTTON_LABELS.GENERATE_FROM_CODE;
   }
 
   if (activeTab.value === EditorType.GRID) {
-    return "Generate from Grid";
+    return BUTTON_LABELS.GENERATE_FROM_GRID;
   }
 
-  return "Generate from Visual";
+  return BUTTON_LABELS.GENERATE_FROM_VISUAL;
 });
 
 const selectedNode = computed(() => {
@@ -80,14 +84,14 @@ const selectedNode = computed(() => {
 
 const simulationLabel = computed(() => {
   if (preview.isSimulationStopping) {
-    return "Stopping Simulation...";
+    return STATUS_LABELS.STOPPING;
   }
 
   if (!preview.isReady) {
-    return "Simulation unavailable";
+    return STATUS_LABELS.UNAVAILABLE;
   }
 
-  return preview.isRunning ? "Stop Simulation" : "Start Simulation";
+  return preview.isRunning ? STATUS_LABELS.STOP : STATUS_LABELS.START;
 });
 
 const simulationDisabled = computed(() => {
@@ -170,9 +174,17 @@ const attachOverlayManager = (vizInstance: PatternViz3D | null) => {
 
   patternViz.value = vizInstance;
   vizInstance.on(PatternViz3DEvents.mouseover, (event) => {
+    if (!event) {
+      return;
+    }
+
     overlayManager.value?.addOverlay(event);
   });
   vizInstance.on(PatternViz3DEvents.mouseout, (event) => {
+    if (!event) {
+      return;
+    }
+
     overlayManager.value?.removeOverlay(event);
   });
   vizInstance.on(PatternViz3DEvents.render, () => {
@@ -185,7 +197,7 @@ const attachVizSelection = (vizInstance: PatternViz3D | null) => {
     return;
   }
 
-  vizInstance.on(PatternViz3DEvents.click, (node: KnitNode3D) => {
+  vizInstance.on(PatternViz3DEvents.click, (node: KnitNode3D | null) => {
     const selectedId = node?.id ?? null;
     selectedNodeId.value = selectedId;
     if (selectedId !== null) {
@@ -193,7 +205,11 @@ const attachVizSelection = (vizInstance: PatternViz3D | null) => {
     }
   });
 
-  vizInstance.on(PatternViz3DEvents.paint, (node: KnitNode3D) => {
+  vizInstance.on(PatternViz3DEvents.paint, (node: KnitNode3D | null) => {
+    if (!node) {
+      return;
+    }
+
     const sourceNode = store.state.graph.nodes.find((graphNode) => graphNode.id === node.id);
     if (!sourceNode) {
       return;
@@ -310,13 +326,35 @@ const onVizReady = (vizInstance: PatternViz3D) => {
   vizInstance.setDrawingColor(drawingColor.value);
 };
 
+const clearToastTimer = () => {
+  if (toastTimerId.value !== null) {
+    window.clearTimeout(toastTimerId.value);
+    toastTimerId.value = null;
+  }
+};
+
+const showToast = (message: string) => {
+  clearToastTimer();
+  toastMessage.value = message;
+  toastVisible.value = true;
+  toastTimerId.value = window.setTimeout(() => {
+    toastVisible.value = false;
+    toastTimerId.value = null;
+  }, UI_CONFIG.TOAST_DURATION_MS);
+};
+
+const onVizError = (message: string) => {
+  showToast(`An error occurred: ${message}`);
+};
+
 const syncOverlayForActiveTab = () => {
   attachOverlayManager(vizRendererRef.value?.getViz() ?? null);
 };
 
 onUnmounted(() => {
+  clearToastTimer();
   cancelRun();
-  vizRendererRef.value?.dispose();
+  // vizRendererRef.value?.dispose() removed: cleanup is now handled internally
 });
 
 watch(activeTab, () => {
@@ -382,7 +420,7 @@ watch(drawingColor, (color) => {
         >
       </div>
       <div class="stats-list">
-        <span><strong>Status:</strong> {{ preview.isLoading ? "Preparing" : preview.isReady ? "Ready" : "Idle" }}</span>
+        <span><strong>Status:</strong> {{ preview.isLoading ? STATUS_LABELS.PREPARING : preview.isReady ? STATUS_LABELS.READY : STATUS_LABELS.IDLE }}</span>
         <span><strong>Nodes:</strong> {{ store.state.graph.nodes.length }}</span>
         <span><strong>Step:</strong> {{ preview.step }}</span>
         <span><strong>Delta:</strong> {{ preview.accDelta.toFixed(6) }}</span>
@@ -406,7 +444,10 @@ watch(drawingColor, (color) => {
           Apply Drawings
         </Btn>
       </div>
-      <VizRenderer ref="vizRendererRef" @status="onVizStatus" @viz-ready="onVizReady" />
+      <div class="toast toast-error" v-if="toastVisible" role="status" aria-live="polite">
+        {{ toastMessage }}
+      </div>
+      <VizRenderer ref="vizRendererRef" @status="onVizStatus" @viz-ready="onVizReady" @error="onVizError" />
     </section>
   </main>
 </template>
@@ -479,6 +520,20 @@ watch(drawingColor, (color) => {
   padding: 0.45rem;
   background: var(--color-background-soft);
   border: var(--border-container);
+}
+
+.toast {
+  margin-bottom: 0.5rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 0.35rem;
+  border: 1px solid;
+  font-size: 0.92rem;
+}
+
+.toast-error {
+  color: #7a1f1f;
+  background: #ffe8e8;
+  border-color: #e99a9a;
 }
 
 .control-group {

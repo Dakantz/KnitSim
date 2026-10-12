@@ -75,6 +75,9 @@ export const snapshotToGraph = (snapshot: GraphSnapshot): KnitGraph => {
 
     graph.nodes[knitNode.id] = knitNode;
     previousByNodeId.set(node.id, node.previousNodeId);
+
+    // Keep the global id counter ahead of restored IDs.
+    KnitNode.idCounter = Math.max(KnitNode.idCounter, knitNode.id + 1);
   }
 
   for (const [id, previousNodeId] of previousByNodeId) {
