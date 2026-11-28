@@ -1,6 +1,6 @@
 # KnitSim
 
-KnitSim offers an integrated code and knitting simulation to exploratively design patterns and knitting pieces, while allowing the users to simulate the fabric stresses right in the web browser using WebAssembly!
+KnitSim offers an integrated code and knitting simulation to exploratively design patterns and knitting pieces, while allowing the users to simulate the fabric stresses right in the web browser using WebGPU!
 
 ![beanie](figures/tube_big.png)
 
