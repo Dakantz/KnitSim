@@ -17,7 +17,7 @@ import {
 } from "@/components/editor/editor.constants";
 import type { GridCellState, GridEditorState } from "@/components/editor/editor.types";
 
-const STITCH_OPTIONS = ["KNIT", "PURL", "YARN_OVER"] as const;
+const STITCH_OPTIONS = ["KNIT", "PURL", "YARN_OVER", "SSK", "K2TOG"] as const;
 const PAINT_MODES = ["COLOR_AND_STITCH", "COLOR_ONLY"] as const;
 const CAST_ON_MODES = ["round", "flat"] as const;
 const LABEL_MODES = ["ABBREVIATION", "UNICODE"] as const;
@@ -30,6 +30,7 @@ const emit = defineEmits<{
 		graph: GraphSnapshot;
 		grid: GridEditorState;
 	}): void;
+	(e: "needs-generate"): void;
 }>();
 
 const store = useGlobalEditorStore();
@@ -132,14 +133,18 @@ const paintStop = () => {
 };
 
 const applySample = (name: string) => {
-	const matrix = sampleStore.buildMatrix(name);
-	if (!matrix) {
+	const sample = sampleStore.buildMatrix(name);
+	if (!sample) {
 		return;
 	}
 
-	gridState.cellMatrix = matrix;
-	gridState.rows = matrix.length;
-	gridState.cols = matrix[0]?.length ?? 0;
+	gridState.cellMatrix = sample.matrix;
+	gridState.rows = sample.matrix.length;
+	gridState.cols = sample.matrix[0]?.length ?? 0;
+	if (sample.castOnMode) {
+		gridState.castOnMode = sample.castOnMode;
+	}
+	emit("needs-generate");
 };
 
 const reset = () => {
@@ -178,12 +183,18 @@ const symbolSets = {
 		KNIT: "K",
 		PURL: "P",
 		YARN_OVER: "YO",
+		SSK: "SSK",
+		K2TOG: "K2TOG",
+		DECREASE: "SSK",
 		KNIT_OVER: "YO",
 	},
 	UNICODE: {
 		KNIT: "■",
 		PURL: "●",
 		YARN_OVER: "○",
+		SSK: "\\",
+		K2TOG: "/",
+		DECREASE: "\\",
 		KNIT_OVER: "○",
 	},
 } as const;
@@ -292,6 +303,8 @@ onUnmounted(() => {
 				<g
 					v-for="cell in cellsFlat"
 					:key="cell.id"
+					:data-row="cell.row"
+					:data-col="cell.col"
 					:transform="`translate(${cell.col * (normalizedCellSize + cellGap) + cellGap}, ${cell.row * (normalizedCellSize + cellGap) + cellGap})`"
 					@mousedown.prevent="paintStart(cell.row, cell.col)"
 					@mouseenter="paintDrag(cell.row, cell.col)"

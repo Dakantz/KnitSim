@@ -18,6 +18,7 @@ const localCode = ref("");
 
 const emit = defineEmits<{
   (e: "generate", payload: { code: string; graph: GraphSnapshot }): void;
+  (e: "needs-generate"): void;
 }>();
 
 const sampleNames = computed(() => samplesStore.names);
@@ -77,6 +78,7 @@ const applySample = (key: string) => {
 
   localCode.value = sample;
   setCode(sample);
+  emit("needs-generate");
 };
 
 onMounted(() => {

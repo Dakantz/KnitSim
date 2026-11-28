@@ -3,6 +3,8 @@ export enum KnitNodeType {
   KNIT = "KNIT",
   SLIP = "SLIP",
   YARN_OVER = "YARN_OVER",
+  SSK = "SSK",
+  K2TOG = "K2TOG",
   INCREASE = "INCREASE",
   DECREASE = "DECREASE",
   BIND_OFF = "BIND_OFF",
@@ -162,7 +164,7 @@ export class KnittingState {
         if (procedal == KnitNodeType.YARN_OVER) {
           // set as type for knit construction
           node.type = procedal // save type, then
-          node.yarn_over = true; // doesn't seem to carry on to initGraphWASM for some reason
+          node.yarn_over = true;
           console.log("yarn over", node, this.previous_node);
           traversal = [
             { dir: KnitEdgeDirection.COLUMN, in: true },
@@ -221,12 +223,28 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
     this.edges = [];
     this.state = new KnittingState(this);
   }
+  getNode(id: number): N {
+    const node = this.nodes[id];
+    if (!node) {
+      throw new Error(`Graph node ${id} does not exist`);
+    }
+    return node;
+  }
+  getNodes(): N[] {
+    return Object.values(this.nodes);
+  }
+  getEdges(): E[] {
+    return this.edges;
+  }
   edgesof(node: N, direction?: KnitEdgeDirection): E[] {
     let edges = this.edges.filter((edge) => edge.from == node.id || edge.to == node.id);
     if (direction) {
       return edges.filter((edge) => edge.direction == direction);
     }
     return edges;
+  }
+  edgesOf(node: N, direction?: KnitEdgeDirection): E[] {
+    return this.edgesof(node, direction);
   }
   incoming(node: N, direction?: KnitEdgeDirection): E[] {
     let edges = this.edges.filter((edge) => edge.to == node.id);
@@ -300,29 +318,30 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
   row(node: N): { round: N[]; closed: boolean } {
     let current_node = node;
     let forward_nodes = [node];
+    let visited = new Set([node.id]);
     let closed = false;
     while (current_node) {
-      //check downward facing edges too as round knitting just goes around and links back to the start using this way
-      let col_edge = this.edges.find(
-        (edges) => edges.direction == KnitEdgeDirection.COLUMN && edges.to == current_node.id
-      );
-      if (col_edge && col_edge.from == node.id) {
+      let col_edges = this.incoming(current_node, KnitEdgeDirection.COLUMN);
+      if (col_edges.some((edge) => edge.from == node.id)) {
+        break;
+      }
+      let next_edge = this.outgoing(current_node, KnitEdgeDirection.ROW)[0];
+      if (!next_edge) {
+        break;
+      }
+      if (next_edge.to == node.id) {
         closed = true;
         break;
       }
-      let next_edge = this.edges.find(
-        (edges) => edges.direction == KnitEdgeDirection.ROW && edges.from == current_node.id
-      );
-      if (next_edge) {
-        if (next_edge.to == node.id) {
-          closed = true;
-        } else {
-          current_node = this.nodes[next_edge.to];
-          forward_nodes.push(current_node);
-          continue;
-        }
+      if (visited.has(next_edge.to)) {
+        break;
       }
-      break;
+      current_node = this.nodes[next_edge.to];
+      if (!current_node) {
+        break;
+      }
+      visited.add(current_node.id);
+      forward_nodes.push(current_node);
     }
     let start_node = forward_nodes.find((node) => node.start_of_row);
     if (start_node) {

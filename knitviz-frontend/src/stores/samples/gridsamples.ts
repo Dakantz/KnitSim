@@ -13,6 +13,7 @@ type GridSample = {
   rows: number;
   cols: number;
   cells: GridCellInput[];
+  castOnMode?: "flat" | "round";
 };
 
 const createCell = (row: number, col: number): GridCellState => ({
@@ -66,6 +67,7 @@ const gridSampleMap: Record<string, GridSample> = {
   "Diagonal Fade": {
     rows: 18,
     cols: 24,
+    castOnMode: "round",
     cells: Array.from({ length: 18 * 24 }, (_, index) => {
       const row = Math.floor(index / 24);
       const col = index % 24;
@@ -89,10 +91,17 @@ const gridSampleMap: Record<string, GridSample> = {
         };
       }
 
+      let type: GridCellInput["type"] = "YARN_OVER";
+      if ((row + col) % 4 === 2) {
+        type = "SSK";
+      } else if ((row + col) % 4 === 3) {
+        type = "K2TOG";
+      }
+
       return {
         row,
         col,
-        type: "YARN_OVER",
+        type,
         color: "#ff8d73",
       };
     }),
@@ -100,6 +109,7 @@ const gridSampleMap: Record<string, GridSample> = {
   "Center Texture": {
     rows: 20,
     cols: 26,
+    castOnMode: "round",
     cells: Array.from({ length: 20 * 26 }, (_, index) => {
       const row = Math.floor(index / 26);
       const col = index % 26;
@@ -107,10 +117,17 @@ const gridSampleMap: Record<string, GridSample> = {
       const isCenterBand = distanceToCenter <= 2;
 
       if (isCenterBand && row % 2 === 0) {
+        let type: GridCellInput["type"] = "PURL";
+        if (distanceToCenter === 2) {
+          type = "YARN_OVER";
+        } else if (distanceToCenter === 1) {
+          type = col < 13 ? "SSK" : "K2TOG";
+        }
+
         return {
           row,
           col,
-          type: "YARN_OVER",
+          type,
           color: "#be6aff",
         };
       }
@@ -152,7 +169,10 @@ export const useGridSamplesStore = defineStore("gridSamples", () => {
       };
     }
 
-    return matrix;
+    return {
+      matrix,
+      castOnMode: sample.castOnMode,
+    };
   };
 
   return {

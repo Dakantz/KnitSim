@@ -13,7 +13,7 @@ Local installation:
 
 ```sh
 cd knitviz-frontend
-npm i -D
+npm install
 npm run dev
 ```
 
@@ -22,5 +22,5 @@ Docker build:
 ```sh 
 cd knitviz-frontend
 docker build . -t knitviz-frontend
-docker run -it -p 16001:80 knitvknitviz-frontend 
+docker run -it -p 16001:80 knitviz-frontend
 ```
