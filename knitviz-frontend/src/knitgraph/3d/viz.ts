@@ -59,6 +59,7 @@ export class PatternViz3D {
   changed_highlighted_node = false;
   show_normals = false;
   show_edges = false;
+  show_forces = false;
   show_nodes = true;
   show_labels = true;
   deferCompute = false;
@@ -82,6 +83,7 @@ export class PatternViz3D {
     options: { deferCompute?: boolean; stage: VizRendererStage },
   ) {
     this.graph = new KnitGraph3D(graph);
+    this.show_forces = !this.graph.round;
     this.deferCompute = options.deferCompute ?? false;
     this.sharedStage = options.stage;
     this.init();
@@ -485,6 +487,9 @@ export class PatternViz3D {
       node.normal_helper = new THREE.ArrowHelper(node.normal, node.position, 1, 0xff0000);
       node.normal_helper.visible = this.show_normals;
       this.contentRoot.add(node.normal_helper);
+      node.force_helper = new THREE.ArrowHelper(node.force, node.position, 1, 0x00ff00);
+      node.force_helper.visible = this.show_forces;
+      this.contentRoot.add(node.force_helper);
 
       leftover_path = null;
       if(node.instanced) {
@@ -579,6 +584,7 @@ export class PatternViz3D {
     this.gui.add(this, "show_normals", this.show_normals).onChange(() => this.render());
     this.gui.add(this, "show_edges", this.show_edges).onChange(() => this.render());
     this.gui.add(this, "show_nodes", this.show_nodes).onChange(() => this.render());
+    this.gui.add(this, "show_forces", this.show_forces).onChange(() => this.render());
     this.gui.add(this, "show_labels").onChange(() => this.render());
 
     this.initPool();
