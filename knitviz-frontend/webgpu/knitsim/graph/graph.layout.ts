@@ -119,6 +119,3 @@ export function calculateNormals(graph: KnitGraph3D) {
   return graph.graph_sim.calculateNormals();
 }
 
-export function recenter(graph: KnitGraph3D, offset = new THREE.Vector3(), dampening = 0.1) {
-  return graph.graph_sim.recenter(offset, dampening);
-}

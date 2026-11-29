@@ -12,7 +12,6 @@ export class KnitNode3D extends KnitNode {
   material: THREE.Material;
   mesh: THREE.Mesh;
   normal: THREE.Vector3 = new THREE.Vector3();
-  force: THREE.Vector3 = new THREE.Vector3();
   velocity: THREE.Vector3 = new THREE.Vector3();
   next_dir: THREE.Vector3 = new THREE.Vector3();
   mode: KnitMode = KnitMode.FLAT;
@@ -26,7 +25,6 @@ export class KnitNode3D extends KnitNode {
   node_sphere_mesh: THREE.Mesh;
   normal_helper: THREE.ArrowHelper;
   outgoing_helpers: THREE.ArrowHelper[] = [];
-  force_helper: THREE.ArrowHelper;
 
   row_number_text: HTMLElement = null;
   line_number_element: HTMLElement = null;
@@ -42,7 +40,6 @@ export class KnitNode3D extends KnitNode {
   preRender(viz: PatternViz3D) {
     if (this.node_sphere_mesh) this.node_sphere_mesh.visible = viz.show_nodes;
     if (this.normal_helper) this.normal_helper.visible = viz.show_normals;
-    if (this.force_helper) this.force_helper.visible = viz.show_forces;
     for (let helper of this.outgoing_helpers) {
       helper.visible = viz.show_edges;
     }

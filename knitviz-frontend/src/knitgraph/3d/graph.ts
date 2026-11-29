@@ -162,11 +162,6 @@ export class KnitGraph3D extends KnitGraph<KnitNode3D, KnitEdge> {
         node.normal_helper.setDirection(node.normal);
         node.normal_helper.updateMatrix();
       }
-      if (node.force_helper) {
-        node.force_helper.position.set(node.position.x, node.position.y, node.position.z);
-        node.force_helper.setDirection(node.force);
-        node.force_helper.updateMatrix();
-      }
       let outgoing = this.outgoing(node);
       for (let i = 0; i < node.outgoing_helpers.length; i++) {
         let helper = node.outgoing_helpers[i];
@@ -259,10 +254,6 @@ export class KnitGraph3D extends KnitGraph<KnitNode3D, KnitEdge> {
 
   calculateNormals() {
     return graphLayout.calculateNormals(this);
-  }
-
-  recenter(offset = new THREE.Vector3(), dampening = 0.1) {
-    return graphLayout.recenter(this, offset, dampening);
   }
 
   dispose() {

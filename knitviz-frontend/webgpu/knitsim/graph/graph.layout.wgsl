@@ -83,20 +83,3 @@ fn computeHeuristicLayout(@builtin(global_invocation_id) invocation: vec3<u32>) 
   }
 }
 
-@compute @workgroup_size(1)
-fn recenter(@builtin(global_invocation_id) invocation: vec3<u32>) {
-  if (invocation.x != 0u || recenterParameters.nodeCount == 0u) {
-    return;
-  }
-
-  var center = vec3<f32>(0.0);
-  for (var nodeId = 0u; nodeId < recenterParameters.nodeCount; nodeId += 1u) {
-    center += nodes[nodeId].position.xyz;
-  }
-  center /= f32(recenterParameters.nodeCount);
-  let correction = center * recenterParameters.dampening + recenterParameters.offset.xyz;
-
-  for (var nodeId = 0u; nodeId < recenterParameters.nodeCount; nodeId += 1u) {
-    nodes[nodeId].position = vec4<f32>(nodes[nodeId].position.xyz - correction, 0.0);
-  }
-}
