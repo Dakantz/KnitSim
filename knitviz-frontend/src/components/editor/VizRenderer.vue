@@ -145,6 +145,8 @@ const updateTransformTarget = () => {
   const target = props.showHumanTarget ? selectedTransformTarget() : knitTransformRoot;
   if (target) transformControls.attach(target);
   else transformControls.detach();
+  transformControls.enabled = gizmosVisible.value;
+  transformControls.getHelper().visible = gizmosVisible.value;
   transformControls.setSpace("world");
   transformControls.setMode(gizmoMode.value);
   sharedStage?.render();
