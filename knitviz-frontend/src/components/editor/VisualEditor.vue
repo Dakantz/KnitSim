@@ -15,6 +15,7 @@ import type { VisualEditorState } from "@/components/editor/editor.types";
 
 const emit = defineEmits<{
   (e: "generate", payload: { graph: GraphSnapshot; visual: VisualEditorState }): void;
+  (e: "needs-generate"): void;
 }>();
 
 const props = defineProps<{
@@ -29,6 +30,7 @@ const blocklyDiv = ref<HTMLElement | null>(null);
 const blocklyContainer = ref<HTMLElement | null>(null);
 let workspace: ReturnType<typeof Blockly.inject> | null = null;
 const resizeObserver = ref<ResizeObserver | null>(null);
+const blockIdsByLine = ref<Record<number, string>>({});
 
 const lastLoadedWorkspaceJson = ref("");
 
@@ -73,7 +75,7 @@ const disposeWorkspace = () => {
   }
 };
 
-const syncWorkspace = (workspaceJson: string) => {
+const syncWorkspace = (workspaceJson: string, force = false) => {
   if (!props.isActive || !workspace) {
     return;
   }
@@ -84,7 +86,7 @@ const syncWorkspace = (workspaceJson: string) => {
     return;
   }
 
-  if (workspaceJson === lastLoadedWorkspaceJson.value) {
+  if (!force && workspaceJson === lastLoadedWorkspaceJson.value) {
     return;
   }
 
@@ -109,12 +111,17 @@ const syncWorkspace = (workspaceJson: string) => {
 };
 
 const applySample = (name: string) => {
+  if (!props.isActive) {
+    return;
+  }
+
   const workspaceJson = samplesStore.getWorkspaceJson(name);
   if (!workspaceJson) {
     return;
   }
 
-  syncWorkspace(workspaceJson);
+  syncWorkspace(workspaceJson, true);
+  emit("needs-generate");
 };
 
 onMounted(() => {
@@ -160,7 +167,18 @@ const generate = () => {
 
   const workspaceJson = saveWorkspace();
   lastLoadedWorkspaceJson.value = workspaceJson;
-  const code = workspaceToKnitCode(workspace);
+  const blockIds: Record<number, string> = {};
+  const code = workspaceToKnitCode(workspace)
+    .split("\n")
+    .map((line, index) => {
+      const blockId = line.match(/\/\* knit-block:(.*?) \*\//)?.[1];
+      if (blockId) {
+        blockIds[index + 1] = blockId;
+      }
+      return line.replace(/\s*\/\* knit-block:.*? \*\//, "");
+    })
+    .join("\n");
+  blockIdsByLine.value = blockIds;
   
   emit(
     "generate",
@@ -169,6 +187,11 @@ const generate = () => {
       code,
     }),
   );
+};
+
+const getBlockElement = (lineNumber: number) => {
+  const blockId = blockIdsByLine.value[lineNumber];
+  return (blockId && workspace?.getBlockById(blockId)?.getSvgRoot()) || null;
 };
 
 const reset = () => {
@@ -217,6 +240,7 @@ onBeforeUnmount(() => {
 defineExpose({
   generate,
   reset,
+  getBlockElement,
 });
 </script>
 

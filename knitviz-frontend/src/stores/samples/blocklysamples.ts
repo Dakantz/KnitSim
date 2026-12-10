@@ -35,6 +35,118 @@ const clone = <T>(value: T): T => {
   return JSON.parse(JSON.stringify(value)) as T;
 };
 
+type SerializedBlock = {
+  kind?: "block";
+  type: string;
+  fields?: Record<string, string | number>;
+  inputs?: Record<string, { block: SerializedBlock }>;
+  next?: { block: SerializedBlock };
+};
+
+const chainBlocks = (...blocks: SerializedBlock[]): SerializedBlock => {
+  for (let index = 0; index < blocks.length - 1; index++) {
+    blocks[index].next = { block: blocks[index + 1] };
+  }
+
+  return blocks[0];
+};
+
+const createStitchBlock = (
+  type: "knit_knit_color",
+  stitches: number,
+  color: string,
+): SerializedBlock => ({
+  type,
+  fields: { STITCHES: stitches, COLOR: color },
+});
+
+const createRowBlock = (body: SerializedBlock): SerializedBlock => ({
+  type: "knit_row",
+  inputs: { DO: { block: body } },
+});
+
+const createBeaniePreset = (): SerializedBlock => {
+  const color = "#6b8afd";
+  const crownStitches = [16, 15, 12, 7, 3];
+  const ribRow = createRowBlock({
+    type: "knit_repeat",
+    fields: { TIMES: 8 },
+    inputs: {
+      DO: {
+        block: chainBlocks(
+          createStitchBlock("knit_knit_color", 1, color),
+          { type: "knit_purl_color", fields: { STITCHES: 1, COLOR: color } },
+        ),
+      },
+    },
+  });
+  return chainBlocks(
+    {
+      kind: "block",
+      type: "knit_cast_on",
+      fields: { STITCHES: 16, MODE: "ROUND" },
+    },
+    {
+      type: "knit_repeat",
+      fields: { TIMES: 2 },
+      inputs: {
+        DO: {
+          block: ribRow,
+        },
+      },
+    },
+    ...crownStitches.map((stitches) =>
+      createRowBlock(createStitchBlock("knit_knit_color", stitches, color)),
+    ),
+  );
+};
+
+const createLaceBandPreset = (mode: "FLAT" | "ROUND" = "FLAT"): SerializedBlock =>
+  chainBlocks(
+    { kind: "block", type: "knit_cast_on", fields: { STITCHES: 20, MODE: mode } },
+    {
+      type: "knit_repeat",
+      fields: { TIMES: 6 },
+      inputs: {
+        DO: {
+          block: createRowBlock(
+            chainBlocks(
+              createStitchBlock("knit_knit_color", 5, "#4e86ff"),
+              {
+                type: "knit_purl_color",
+                fields: { STITCHES: 5, COLOR: "#f39d64" },
+              },
+              createStitchBlock("knit_knit_color", 10, "#7a5ce0"),
+            ),
+          ),
+        },
+      },
+    },
+  );
+
+const createTubeScarfPreset = (): SerializedBlock =>
+  chainBlocks(
+    { kind: "block", type: "knit_cast_on", fields: { STITCHES: 12, MODE: "ROUND" } },
+    {
+      type: "knit_repeat",
+      fields: { TIMES: 5 },
+      inputs: {
+        DO: {
+          block: createRowBlock(
+            chainBlocks(
+              createStitchBlock("knit_knit_color", 3, "#4e86ff"),
+              {
+                type: "knit_purl_color",
+                fields: { STITCHES: 3, COLOR: "#f39d64" },
+              },
+              createStitchBlock("knit_knit_color", 6, "#7a5ce0"),
+            ),
+          ),
+        },
+      },
+    },
+  );
+
 const samplePresets = {
   stripedPattern: {
     kind: "block",
@@ -138,156 +250,9 @@ const samplePresets = {
       },
     },
   },
-  laceBand: {
-    kind: "block",
-    type: "knit_cast_on",
-    fields: {
-      STITCHES: 20,
-      MODE: "FLAT",
-    },
-    next: {
-      block: {
-        type: "knit_repeat",
-        fields: {
-          TIMES: 6,
-        },
-        inputs: {
-          DO: {
-            block: {
-              type: "knit_row",
-              inputs: {
-                DO: {
-                  block: {
-                    type: "knit_knit_color",
-                    fields: {
-                      STITCHES: 5,
-                      COLOR: "#4e86ff",
-                    },
-                    next: {
-                      block: {
-                        type: "knit_purl_color",
-                        fields: {
-                          STITCHES: 5,
-                          COLOR: "#f39d64",
-                        },
-                        next: {
-                          block: {
-                            type: "knit_knit_color",
-                            fields: {
-                              STITCHES: 10,
-                              COLOR: "#7a5ce0",
-                            },
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-  beanie: {
-    kind: "block",
-    type: "knit_cast_on",
-    fields: {
-      STITCHES: 24,
-      MODE: "ROUND",
-    },
-    next: {
-      block: {
-        type: "knit_repeat",
-        fields: {
-          TIMES: 6,
-        },
-        inputs: {
-          DO: {
-            block: {
-              type: "knit_row",
-              inputs: {
-                DO: {
-                  block: {
-                    type: "knit_knit_color",
-                    fields: {
-                      STITCHES: 24,
-                      COLOR: "#6b8afd",
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        next: {
-          block: {
-            type: "knit_row",
-            inputs: {
-              DO: {
-                block: {
-                  type: "knit_knit_color",
-                  fields: {
-                    STITCHES: 22,
-                    COLOR: "#5f7de8",
-                  },
-                },
-              },
-            },
-            next: {
-              block: {
-                type: "knit_row",
-                inputs: {
-                  DO: {
-                    block: {
-                      type: "knit_knit_color",
-                      fields: {
-                        STITCHES: 20,
-                        COLOR: "#5670d1",
-                      },
-                    },
-                  },
-                },
-                next: {
-                  block: {
-                    type: "knit_row",
-                    inputs: {
-                      DO: {
-                        block: {
-                          type: "knit_knit_color",
-                          fields: {
-                            STITCHES: 18,
-                            COLOR: "#4f63ba",
-                          },
-                        },
-                      },
-                    },
-                    next: {
-                      block: {
-                        type: "knit_row",
-                        inputs: {
-                          DO: {
-                            block: {
-                              type: "knit_knit_color",
-                              fields: {
-                                STITCHES: 16,
-                                COLOR: "#4758a6",
-                              },
-                            },
-                          },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
+  laceBand: createLaceBandPreset(),
+  beanie: createBeaniePreset(),
+  tubeScarf: createTubeScarfPreset(),
 };
 
 const toWorkspaceBlock = (presetBlock: Record<string, unknown>, id: string) => {
@@ -326,6 +291,15 @@ const blocklySampleMap: Record<string, BlocklySample> = {
       blocks: {
         languageVersion: 0,
         blocks: [toWorkspaceBlock(samplePresets.beanie, "beanie")],
+      },
+    },
+  },
+  "Tube Scarf": {
+    presetBlock: samplePresets.tubeScarf,
+    workspace: {
+      blocks: {
+        languageVersion: 0,
+        blocks: [toWorkspaceBlock(samplePresets.tubeScarf, "tube-scarf")],
       },
     },
   },
@@ -409,19 +383,19 @@ const registerGenerators = () => {
   javascriptGenerator.forBlock.knit_cast_on = function (block) {
     const stitches = block.getFieldValue("STITCHES");
     const mode = block.getFieldValue("MODE");
-    return `state.cast_on(${stitches}, '${mode === "ROUND" ? "round" : "flat"}')\n`;
+    return `state.cast_on(${stitches}, '${mode === "ROUND" ? "round" : "flat"}') /* knit-block:${block.id} */\n`;
   };
 
   javascriptGenerator.forBlock.knit_knit_color = function (block) {
     const stitches = block.getFieldValue("STITCHES");
     const color = block.getFieldValue("COLOR");
-    return `state.color('${color}', 1)\nstate.knit(${stitches}, 'KNIT')\n`;
+    return `state.color('${color}', 1)\nstate.knit(${stitches}, 'KNIT') /* knit-block:${block.id} */\n`;
   };
 
   javascriptGenerator.forBlock.knit_purl_color = function (block) {
     const stitches = block.getFieldValue("STITCHES");
     const color = block.getFieldValue("COLOR");
-    return `state.color('${color}', 1)\nstate.knit(${stitches}, 'PURL')\n`;
+    return `state.color('${color}', 1)\nstate.knit(${stitches}, 'PURL') /* knit-block:${block.id} */\n`;
   };
 
   javascriptGenerator.forBlock.knit_row = function (block) {

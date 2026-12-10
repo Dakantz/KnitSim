@@ -6,7 +6,6 @@ export type VizStatus = {
   isReady: boolean;
   isRunning: boolean;
   isCancelling: boolean;
-  isSimulationStopping: boolean;
   step: number;
   accDelta: number;
 };

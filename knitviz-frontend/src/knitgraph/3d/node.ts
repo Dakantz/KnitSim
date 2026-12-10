@@ -1,4 +1,4 @@
-import { KnitNode } from "..";
+import { KnitMode, KnitNode } from "..";
 import type { PatternViz3D } from "./viz";
 
 import * as d3 from "d3";
@@ -6,18 +6,27 @@ import * as THREE from "three";
 
 export class KnitNode3D extends KnitNode {
   position: THREE.Vector3 = new THREE.Vector3();
+  knit_position: THREE.Vector3 = new THREE.Vector3();
   curve: THREE.CatmullRomCurve3;
   yarn_geometry: THREE.TubeGeometry;
   material: THREE.Material;
   mesh: THREE.Mesh;
   normal: THREE.Vector3 = new THREE.Vector3();
   force: THREE.Vector3 = new THREE.Vector3();
+  velocity: THREE.Vector3 = new THREE.Vector3();
+  next_dir: THREE.Vector3 = new THREE.Vector3();
+  mode: KnitMode = KnitMode.FLAT;
+  previous_node_id: number;
+  target_node_id: number = 0;
+  inc_node_ids: number[] = [];
+  has_above_node: boolean = false;
   instanced: boolean = true;
+  mergeFanIn: number = 1;
 
   node_sphere_mesh: THREE.Mesh;
   normal_helper: THREE.ArrowHelper;
-  outgoing_helpers: THREE.ArrowHelper[] = [];
   force_helper: THREE.ArrowHelper;
+  outgoing_helpers: THREE.ArrowHelper[] = [];
 
   row_number_text: HTMLElement = null;
   line_number_element: HTMLElement = null;
@@ -26,6 +35,7 @@ export class KnitNode3D extends KnitNode {
     for (let key in node) {
       this[key] = node[key];
     }
+    this.previous_node_id = this.previous_node?.id ?? this.id;
     this.position = new THREE.Vector3();
   }
 
@@ -44,15 +54,17 @@ export class KnitNode3D extends KnitNode {
       // }
     }
     if (this.row_number_text) {
-      let bounds = viz.renderer.domElement.getBoundingClientRect();
-      const vector = this.position.clone().project(viz.camera);
+      const canvasBounds = viz.renderer.domElement.getBoundingClientRect();
+      const hostBounds = viz.three_div.getBoundingClientRect();
+      const worldPosition = viz.contentRoot.localToWorld(this.position.clone());
+      const vector = worldPosition.project(viz.camera);
       if (vector.x > 1 || vector.x < -1 || vector.y > 1 || vector.y < -1) {
         this.row_number_text.style.visibility = "hidden";
         return;
       }
       this.row_number_text.style.visibility = "visible";
-      let x = bounds.x + (vector.x * 0.5 + 0.5) * bounds.width;
-      let y = bounds.y + (vector.y * -0.5 + 0.5) * bounds.height;
+      const x = canvasBounds.left - hostBounds.left + (vector.x * 0.5 + 0.5) * canvasBounds.width;
+      const y = canvasBounds.top - hostBounds.top + (vector.y * -0.5 + 0.5) * canvasBounds.height;
       this.row_number_text.style.left = `${x}px`;
       this.row_number_text.style.top = `${y}px`;
     }

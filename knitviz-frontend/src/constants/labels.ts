@@ -2,7 +2,6 @@ export const STATUS_LABELS = {
   PREPARING: 'Preparing',
   READY: 'Ready',
   IDLE: 'Idle',
-  STOPPING: 'Stopping Simulation...',
   UNAVAILABLE: 'Simulation unavailable',
   START: 'Start Simulation',
   STOP: 'Stop Simulation',

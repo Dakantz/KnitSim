@@ -20,39 +20,51 @@ const editorType = EditorType;
 
 const codeEditorRef = ref<{ getEditorView: () => EditorView | null; generate: () => void; } | null>(null);
 const gridEditorRef = ref<{ generate: () => void; } | null>(null);
-const visualEditorRef = ref<{ generate: () => void; } | null>(null);
+const visualEditorRef = ref<{ generate: () => void; getBlockElement: (lineNumber: number) => Element | null; } | null>(null);
 
 const vizRendererRef = ref<{
   startRun: (snapshot: typeof store.state.graph) => void;
   cancelRun: () => void;
   toggleRun: (snapshot: typeof store.state.graph) => void;
   toggleSimulation: (timeStep: number) => void;
+  setGizmosVisible: (visible: boolean) => void;
   getStatus: () => VizStatus;
   getViz: () => PatternViz3D | null;
 } | null>(null);
 
 const activeTab = ref<EditorType>(EditorType.VISUAL);
+const previewTarget = ref<"knit" | "human">("knit");
+const isHumanTarget = computed(() => previewTarget.value === "human");
 const overlayManager = shallowRef<KnitGraphOverlayManager | null>(null);
 const patternViz = shallowRef<PatternViz3D | null>(null);
 const selectedNodeId = ref<number | null>(null);
 const nodeDrafts = ref<NodeDraftsById>({});
+const showSourceLinks = ref(true);
+const lastSourceEditorTab = ref<EditorType>(EditorType.VISUAL);
 
 const preview = reactive<VizStatus>({
   isLoading: false,
   isReady: false,
   isRunning: false,
   isCancelling: false,
-  isSimulationStopping: false,
   step: 0,
   accDelta: 0,
 });
+const previewNeedsGenerate = ref(false);
+const previewNeedsGenerateFrom = ref<EditorType | null>(null);
+const previewNeedsGenerateLabel = computed(() => {
+  if (previewNeedsGenerateFrom.value === EditorType.CODE) return "Code";
+  if (previewNeedsGenerateFrom.value === EditorType.GRID) return "Grid";
+  return "Visual";
+});
 
-const simulationTimeStep = ref(100);
+const simulationTimeStep = ref(50);
 const toastMessage = ref("");
 const toastVisible = ref(false);
 const toastTimerId = ref<number | null>(null);
 
 const isDrawingMode = ref(false);
+const showGizmos = ref(true);
 const drawingColor = ref("#000000");
 const hasPendingDrafts = computed(() => Object.keys(nodeDrafts.value).length > 0);
 
@@ -83,10 +95,6 @@ const selectedNode = computed(() => {
 });
 
 const simulationLabel = computed(() => {
-  if (preview.isSimulationStopping) {
-    return STATUS_LABELS.STOPPING;
-  }
-
   if (!preview.isReady) {
     return STATUS_LABELS.UNAVAILABLE;
   }
@@ -95,7 +103,11 @@ const simulationLabel = computed(() => {
 });
 
 const simulationDisabled = computed(() => {
-  return !preview.isReady || preview.isCancelling || preview.isSimulationStopping;
+  return !preview.isReady || preview.isCancelling;
+});
+
+const generateDisabled = computed(() => {
+  return preview.isRunning;
 });
 
 const snapshotNodesForEditor = computed(() => {
@@ -140,7 +152,6 @@ const resetViz = (clearSelection = true) => {
     isReady: false,
     isRunning: false,
     isCancelling: false,
-    isSimulationStopping: false,
     step: 0,
     accDelta: 0,
   });
@@ -151,7 +162,11 @@ const applyVizStatus = (status: VizStatus) => {
 };
 
 const attachOverlayManager = (vizInstance: PatternViz3D | null) => {
-  if (!vizInstance || activeTab.value !== EditorType.CODE) {
+  if (
+    !vizInstance ||
+    !showSourceLinks.value ||
+    (activeTab.value !== EditorType.CODE && activeTab.value !== EditorType.GRID && activeTab.value !== EditorType.VISUAL)
+  ) {
     if (overlayManager.value) {
       overlayManager.value.dispose();
       overlayManager.value = null;
@@ -159,14 +174,27 @@ const attachOverlayManager = (vizInstance: PatternViz3D | null) => {
     return;
   }
 
-  const editorView = codeEditorRef.value?.getEditorView() ?? null;
-  if (!editorView) {
+  const editorView = activeTab.value === EditorType.CODE ? codeEditorRef.value?.getEditorView() ?? null : null;
+  if (activeTab.value === EditorType.CODE && !editorView) {
     return;
   }
 
-  if (!overlayManager.value) {
-    overlayManager.value = new KnitGraphOverlayManager(vizInstance, editorView);
+  const sourceElement =
+    activeTab.value === EditorType.GRID
+      ? (node: KnitNode3D) => {
+          const row = Math.max(0, node.row_number - 1);
+          return document.querySelector(
+            `.grid-editor .grid-canvas g[data-row="${row}"][data-col="${node.col_number}"]`,
+          );
+        }
+      : activeTab.value === EditorType.VISUAL
+        ? (node: KnitNode3D) => visualEditorRef.value?.getBlockElement(node.line_number) ?? null
+        : undefined;
+
+  if (overlayManager.value) {
+    overlayManager.value.dispose();
   }
+  overlayManager.value = new KnitGraphOverlayManager(vizInstance, editorView, sourceElement);
 
   if (patternViz.value === vizInstance) {
     return;
@@ -200,7 +228,7 @@ const attachVizSelection = (vizInstance: PatternViz3D | null) => {
   vizInstance.on(PatternViz3DEvents.click, (node: KnitNode3D | null) => {
     const selectedId = node?.id ?? null;
     selectedNodeId.value = selectedId;
-    if (selectedId !== null) {
+    if (selectedId !== null && !showSourceLinks.value) {
       activeTab.value = EditorType.NODE;
     }
   });
@@ -264,6 +292,8 @@ const maybeStartSimulation = () => {
 };
 
 const triggerAutoPreview = () => {
+  previewNeedsGenerate.value = false;
+  previewNeedsGenerateFrom.value = null;
   nextTick(() => {
     startRun();
   });
@@ -289,6 +319,11 @@ const applyGeneratedGraph = <TPayload>(payload: TPayload, apply: (value: TPayloa
   nodeDrafts.value = {};
   apply(payload);
   triggerAutoPreview();
+};
+
+const markEditorPreviewNeedsGenerate = (source: EditorType) => {
+  previewNeedsGenerate.value = true;
+  previewNeedsGenerateFrom.value = source;
 };
 
 const onCodeGenerate = (payload: Parameters<typeof store.applyCodeGenerate>[0]) => {
@@ -354,10 +389,19 @@ const syncOverlayForActiveTab = () => {
 onUnmounted(() => {
   clearToastTimer();
   cancelRun();
-  // vizRendererRef.value?.dispose() removed: cleanup is now handled internally
 });
 
 watch(activeTab, () => {
+  if (activeTab.value !== EditorType.NODE) {
+    lastSourceEditorTab.value = activeTab.value;
+  }
+  syncOverlayForActiveTab();
+});
+
+watch(showSourceLinks, (enabled) => {
+  if (enabled && activeTab.value === EditorType.NODE) {
+    activeTab.value = lastSourceEditorTab.value;
+  }
   syncOverlayForActiveTab();
 });
 
@@ -367,6 +411,10 @@ watch(isDrawingMode, (enabled) => {
 
 watch(drawingColor, (color) => {
   vizRendererRef.value?.getViz()?.setDrawingColor(color);
+});
+
+watch(showGizmos, (visible) => {
+  vizRendererRef.value?.setGizmosVisible(visible);
 });
 </script>
 
@@ -384,13 +432,19 @@ watch(drawingColor, (color) => {
       </div>
 
       <div class="editor-content">
-        <Code ref="codeEditorRef" v-show="activeTab === editorType.CODE" @generate="onCodeGenerate" />
-        <GridEditor ref="gridEditorRef" v-show="activeTab === editorType.GRID" @generate="onGridGenerate" />
+        <Code ref="codeEditorRef" v-show="activeTab === editorType.CODE" @generate="onCodeGenerate" @needs-generate="markEditorPreviewNeedsGenerate(editorType.CODE)" />
+        <GridEditor
+          ref="gridEditorRef"
+          v-show="activeTab === editorType.GRID"
+          @generate="onGridGenerate"
+          @needs-generate="markEditorPreviewNeedsGenerate(editorType.GRID)"
+        />
         <VisualEditor
           ref="visualEditorRef"
           v-show="activeTab === editorType.VISUAL"
           :is-active="activeTab === editorType.VISUAL"
           @generate="onVisualGenerate"
+          @needs-generate="markEditorPreviewNeedsGenerate(editorType.VISUAL)"
         />
         <NodeEditor
           v-if="activeTab === editorType.NODE"
@@ -408,46 +462,88 @@ watch(drawingColor, (color) => {
       <header class="panel-header">
         <h3>Preview and Controls</h3>
       </header>
-      <div class="preview-toolbar">
-        <Btn btn_width="10.5rem" btn_height="2.7rem" @click="generateFromActiveEditor">{{ generateLabel }}</Btn>
-        <Btn btn_width="8rem" btn_height="2.7rem" @click="renderGraph">{{ runLabel }}</Btn>
-        <Btn
-          btn_width="10rem"
-          btn_height="2.7rem"
-          :disabled="simulationDisabled"
-          @click="maybeStartSimulation"
-          >{{ simulationLabel }}</Btn
-        >
-      </div>
-      <div class="stats-list">
-        <span><strong>Status:</strong> {{ preview.isLoading ? STATUS_LABELS.PREPARING : preview.isReady ? STATUS_LABELS.READY : STATUS_LABELS.IDLE }}</span>
-        <span><strong>Nodes:</strong> {{ store.state.graph.nodes.length }}</span>
-        <span><strong>Step:</strong> {{ preview.step }}</span>
-        <span><strong>Delta:</strong> {{ preview.accDelta.toFixed(6) }}</span>
-      </div>
-      <div class="drawing-controls" v-if="preview.isReady">
-        <label class="control-group">
-          <input type="checkbox" v-model="isDrawingMode" />
-          <span>Drawing Mode</span>
+      <div class="knit-preview">
+        <label class="target-control">
+          Preview target
+          <select v-model="previewTarget">
+            <option value="knit">Knit pattern</option>
+            <option value="human">Androgynous Human</option>
+          </select>
         </label>
-        <label class="control-group" v-if="isDrawingMode">
-          <span>Color:</span>
-          <input type="color" v-model="drawingColor" />
-        </label>
-        <Btn
-          v-if="isDrawingMode"
-          btn_width="9.5rem"
-          btn_height="2.2rem"
-          :disabled="!hasPendingDrafts"
-          @click="applyAllNodeChanges"
-        >
-          Apply Drawings
-        </Btn>
+        <div class="preview-toolbar">
+          <Btn
+            btn_width="10.5rem"
+            btn_height="2.7rem"
+            :disabled="generateDisabled"
+            @click="generateFromActiveEditor"
+          >
+            {{ generateLabel }}
+          </Btn>
+          <Btn btn_width="8rem" btn_height="2.7rem" @click="renderGraph">{{ runLabel }}</Btn>
+          <Btn
+            btn_width="10rem"
+            btn_height="2.7rem"
+            :disabled="simulationDisabled"
+            @click="maybeStartSimulation"
+          >
+            {{ simulationLabel }}
+          </Btn>
+        </div>
+        <div class="stats-list">
+          <span>
+            <strong>Status:</strong>
+            {{
+              preview.isLoading
+                ? STATUS_LABELS.PREPARING
+                : preview.isReady
+                  ? STATUS_LABELS.READY
+                  : STATUS_LABELS.IDLE
+            }}
+          </span>
+          <span><strong>Nodes:</strong> {{ store.state.graph.nodes.length }}</span>
+          <span><strong>Step:</strong> {{ preview.step }}</span>
+          <span><strong>Delta:</strong> {{ preview.accDelta.toFixed(6) }}</span>
+        </div>
+        <div class="drawing-controls" v-if="preview.isReady">
+          <strong class="control-heading">Modes:</strong>
+          <label class="control-group">
+            <input type="checkbox" v-model="isDrawingMode" />
+            <span>Drawing</span>
+          </label>
+          <label class="control-group">
+            <input type="checkbox" v-model="showSourceLinks" />
+            <span>Source Link</span>
+          </label>
+          <label class="control-group">
+            <input type="checkbox" v-model="showGizmos" />
+            <span>Gizmos</span>
+          </label>
+          <div v-if="isDrawingMode" class="drawing-tools" aria-label="Drawing tools">
+            <label class="control-group">
+              <span>Color:</span>
+              <input type="color" v-model="drawingColor" />
+            </label>
+            <Btn
+              btn_width="9.5rem"
+              btn_height="2.2rem"
+              :disabled="!hasPendingDrafts"
+              @click="applyAllNodeChanges"
+            >
+              Apply Drawings
+            </Btn>
+          </div>
+        </div>
+        <div class="toast toast-error" v-if="toastVisible" role="status" aria-live="polite">
+          {{ toastMessage }}
+        </div>
+        <VizRenderer
+          ref="vizRendererRef"
+          :show-human-target="isHumanTarget"
+          @status="onVizStatus"
+          @viz-ready="onVizReady"
+          @error="onVizError"
+        />
       </div>
-      <div class="toast toast-error" v-if="toastVisible" role="status" aria-live="polite">
-        {{ toastMessage }}
-      </div>
-      <VizRenderer ref="vizRendererRef" @status="onVizStatus" @viz-ready="onVizReady" @error="onVizError" />
     </section>
   </main>
 </template>
@@ -497,10 +593,24 @@ watch(drawingColor, (color) => {
   overflow: auto;
 }
 
+.knit-preview {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
 .preview-toolbar {
   display: flex;
   flex-wrap: wrap;
   gap: 0.45rem;
+  margin-bottom: 0.5rem;
+}
+
+.target-control {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
   margin-bottom: 0.5rem;
 }
 
@@ -512,14 +622,29 @@ watch(drawingColor, (color) => {
   margin-bottom: 0.45rem;
 }
 
+.preview-stale {
+  margin: 0 0 0.45rem;
+  padding: 0.45rem 0.6rem;
+  color: var(--color-text);
+  background: var(--color-background-soft);
+  border: var(--border-container);
+}
+
 .drawing-controls {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.45rem;
   padding: 0.45rem;
   background: var(--color-background-soft);
   border: var(--border-container);
+}
+
+.drawing-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
 
 .toast {
@@ -543,6 +668,12 @@ watch(drawingColor, (color) => {
   font-size: 0.9rem;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.control-heading {
+  display: flex;
+  align-items: center;
+  margin-right: 0.2rem;
 }
 
 .control-group input[type="checkbox"] {

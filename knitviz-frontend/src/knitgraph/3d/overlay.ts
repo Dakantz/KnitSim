@@ -9,7 +9,8 @@ export class KnitGraphOverlayManager {
   overlays: { [key: string]: KnitGraphOverlay } = {};
   constructor(
     public viz: PatternViz3D,
-    public editor: EditorView,
+    public editor: EditorView | null,
+    public sourceElement?: (n: KnitNode3D) => Element | null,
   ) {
     this.init();
   }
@@ -27,11 +28,10 @@ export class KnitGraphOverlayManager {
   }
 
   addOverlay(n: KnitNode3D) {
-    let overlay = new KnitGraphOverlay(this, n);
     if (this.overlays[n.id]) {
       this.removeOverlay(n);
     }
-    this.overlays[n.id] = overlay;
+    this.overlays[n.id] = new KnitGraphOverlay(this, n);
   }
   removeOverlay(n: KnitNode3D) {
     if (this.overlays[n.id]) {
@@ -75,18 +75,20 @@ export class KnitGraphOverlay {
       .style("stroke-width", "2px")
       .style("pointer-events", "none")
       .style("fill", "none")
-      .style("alpha", "0.5");
+      .style("opacity", "0.5");
   }
 
   update() {
-    if (!this.manager.editor || !this.manager.editor.state) {
+    if (!this.manager.sourceElement && (!this.manager.editor || !this.manager.editor.state)) {
       this.overlay.attr("visibility", "hidden");
       this.link.attr("visibility", "hidden");
       return;
     }
 
-    let bounds = this.manager.viz.renderer.domElement.getBoundingClientRect();
-    const vector = this.n.position.clone().project(this.manager.viz.camera);
+    const bounds = this.manager.viz.renderer.domElement.getBoundingClientRect();
+    this.manager.viz.contentRoot.updateMatrixWorld(true);
+    const nodePosition = this.n.position.clone().applyMatrix4(this.manager.viz.contentRoot.matrixWorld);
+    const vector = nodePosition.project(this.manager.viz.camera);
     if (vector.x > 1 || vector.x < -1 || vector.y > 1 || vector.y < -1) {
       this.overlay.attr("visibility", "hidden");
       this.link.attr("visibility", "hidden");
@@ -96,26 +98,36 @@ export class KnitGraphOverlay {
     let y = bounds.y + (vector.y * -0.5 + 0.5) * bounds.height;
 
     let from = { x: x, y: y };
-    const lineNumber = this.n.line_number - 2;
-    const maxLine = this.manager.editor.state.doc.lines;
-    if (lineNumber < 1 || lineNumber > maxLine) {
-      this.overlay.attr("visibility", "hidden");
-      this.link.attr("visibility", "hidden");
-      return;
-    }
+    let to: { x: number; y: number };
+    if (this.manager.sourceElement) {
+      const source = this.manager.sourceElement(this.n);
+      if (!source) {
+        this.overlay.attr("visibility", "hidden");
+        this.link.attr("visibility", "hidden");
+        return;
+      }
+      const bounds = source.getBoundingClientRect();
+      to = { x: bounds.right, y: bounds.top + bounds.height / 2 };
+    } else {
+      const lineNumber = this.n.line_number - 2;
+      const maxLine = this.manager.editor!.state.doc.lines;
+      if (lineNumber < 1 || lineNumber > maxLine) {
+        this.overlay.attr("visibility", "hidden");
+        this.link.attr("visibility", "hidden");
+        return;
+      }
 
-    let coords_line = this.manager.editor.state.doc.line(lineNumber);
-    let line = this.manager.editor.coordsAtPos(coords_line.to);
-    if (!line) {
-      this.overlay.attr("visibility", "hidden");
-      this.link.attr("visibility", "hidden");
-      // console.log("No line found for", this.n.line_number);
-      return;
+      const coordsLine = this.manager.editor!.state.doc.line(lineNumber);
+      const line = this.manager.editor!.coordsAtPos(coordsLine.to);
+      if (!line) {
+        this.overlay.attr("visibility", "hidden");
+        this.link.attr("visibility", "hidden");
+        return;
+      }
+      to = { x: line.left, y: line.top };
     }
     this.overlay.attr("visibility", "visible");
     this.link.attr("visibility", "visible");
-    let to = { x: line.left, y: line.top };
-    // console.log("From", from, "To", to, coords_line, "L", this.n.line_number)
 
     this.link.attr(
       "d",

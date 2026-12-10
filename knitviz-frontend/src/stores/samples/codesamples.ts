@@ -7,13 +7,18 @@ for (let row = 0; row < 16; row++) {
   this.knit(24, row % 2 === 0 ? 'knit' : 'purl')
   this.end_row()
 }`,
-  Beanie: `this.cast_on(24, 'round')
-let stitches = 24
-for (let i = 0; i < 8; i++) {
-  this.color('#6b8afd')
+  Beanie: `this.cast_on(16, 'round')
+this.color('#6b8afd')
+for (let row = 0; row < 2; row++) {
+  for (let repeat = 0; repeat < 8; repeat++) {
+    this.knit(1, 'knit')
+    this.knit(1, 'purl')
+  }
+  this.end_row()
+}
+for (const stitches of [16, 15, 12, 7, 3]) {
   this.knit(stitches, 'knit')
   this.end_row()
-  stitches -= 2
 }`,
   "Ribbed Panel": `this.cast_on(28, 'flat')
 for (let row = 0; row < 14; row++) {

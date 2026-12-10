@@ -1,6 +1,6 @@
 # KnitSim
 
-KnitSim offers an integrated code and knitting simulation to exploratively design patterns and knitting pieces, while allowing the users to simulate the fabric stresses right in the web browser using WebAssembly!
+KnitSim offers an integrated code and knitting simulation to exploratively design patterns and knitting pieces, while allowing the users to simulate the fabric stresses right in the web browser using WebGPU!
 
 ![beanie](figures/tube_big.png)
 
@@ -13,7 +13,7 @@ Local installation:
 
 ```sh
 cd knitviz-frontend
-npm i -D
+npm install
 npm run dev
 ```
 
@@ -22,5 +22,5 @@ Docker build:
 ```sh 
 cd knitviz-frontend
 docker build . -t knitviz-frontend
-docker run -it -p 16001:80 knitvknitviz-frontend 
+docker run -it -p 16001:80 knitviz-frontend
 ```
