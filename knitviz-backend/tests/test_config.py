@@ -128,6 +128,41 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(os.environ["KNITSIM_ENDPOINT_0_NAME"], "local")
                 self.assertEqual(os.environ["KNITSIM_ENDPOINT_0_API"], "http://127.0.0.1:8080/v1")
 
+    def test_settings_reloader_picks_up_env_edits_and_survives_invalid_mid_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "KNITSIM_ENDPOINT_0_NAME=local\n"
+                "KNITSIM_ENDPOINT_0_API=http://127.0.0.1:9292/v1\n"
+                "KNITSIM_AGENT_MODELS=local/qwen4-35b-worker\n",
+                "utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                reloader = config.SettingsReloader(env_paths=[env_file])
+                self.assertEqual(reloader.get().targets_for("agent")[0].model, "qwen4-35b-worker")
+                # `.env` loading must not pollute os.environ
+                self.assertNotIn("KNITSIM_AGENT_MODELS", os.environ)
+
+                # Edit `.env` to switch model (bump mtime/size cleanly)
+                env_file.write_text(
+                    "KNITSIM_ENDPOINT_0_NAME=local\n"
+                    "KNITSIM_ENDPOINT_0_API=http://127.0.0.1:9292/v1\n"
+                    "KNITSIM_AGENT_MODELS=local/bonsai2.5-27b-worker\n",
+                    "utf-8",
+                )
+                os.utime(env_file, (env_file.stat().st_atime + 2, env_file.stat().st_mtime + 2))
+                self.assertEqual(reloader.get().targets_for("agent")[0].model, "bonsai2.5-27b-worker")
+
+                # Temporarily invalid `.env` (unknown prefix) keeps previous working settings
+                env_file.write_text(
+                    "KNITSIM_ENDPOINT_0_NAME=local\n"
+                    "KNITSIM_ENDPOINT_0_API=http://127.0.0.1:9292/v1\n"
+                    "KNITSIM_AGENT_MODELS=typo/bonsai2.5-27b-worker\n",
+                    "utf-8",
+                )
+                os.utime(env_file, (env_file.stat().st_atime + 4, env_file.stat().st_mtime + 4))
+                self.assertEqual(reloader.get().targets_for("agent")[0].model, "bonsai2.5-27b-worker")
+
 
 if __name__ == "__main__":
     unittest.main()

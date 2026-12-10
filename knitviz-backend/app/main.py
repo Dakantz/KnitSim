@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Iterable, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -13,7 +15,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.v1 import guide, health, jobs, sessions
 from app.api.v1.deps import AppContainer
-from app.config import Settings, load_settings
+from app.config import Settings, SettingsReloader
 from app.jobs.base import JobRunner
 from app.jobs.memory import InMemoryJobRunner
 from app.security.guardrails import redact_sensitive
@@ -29,41 +31,56 @@ log = logging.getLogger("knitsim.api")
 def create_app(
     settings: Optional[Settings] = None,
     *,
+    env_paths: Optional[Iterable[Path]] = None,
     http_client: Optional[httpx.AsyncClient] = None,
     session_store: Optional[SessionStore] = None,
     rate_limiter: Optional[RateLimiter] = None,
     job_runner: Optional[JobRunner] = None,
 ) -> FastAPI:
-    cfg = load_settings() if settings is None else settings
+    reloader: Optional[SettingsReloader] = SettingsReloader(env_paths=env_paths) if settings is None else None
+    settings_getter: Callable[[], Settings] = reloader.get if reloader is not None else (lambda: settings)  # type: ignore[return-value]
+    initial_cfg = settings_getter()
     owns_http_client = http_client is None
     shared_http = (
         http_client
         if http_client is not None
         else httpx.AsyncClient(
-            timeout=httpx.Timeout(cfg.upstream_timeout_s, connect=cfg.connect_timeout_s),
+            timeout=httpx.Timeout(initial_cfg.upstream_timeout_s, connect=initial_cfg.connect_timeout_s),
             follow_redirects=False,
         )
     )
     store = session_store or InMemorySessionStore(
-        ttl_seconds=cfg.session_ttl_seconds,
-        max_sessions=cfg.max_sessions,
+        ttl_seconds=initial_cfg.session_ttl_seconds,
+        max_sessions=initial_cfg.max_sessions,
     )
     limiter = rate_limiter or InMemoryRateLimiter()
     runner = job_runner or InMemoryJobRunner()
-    llm_client = LlmClient(shared_http, cfg)
+    llm_client = LlmClient(shared_http, settings_getter)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        cfg = settings_getter()
         log.info(
-            "KnitSim backend ready on http://%s:%s (endpoints=%d, features=%s)",
+            "KnitSim backend ready on http://%s:%s (endpoints=%d, models=%s)",
             cfg.host,
             cfg.port,
             len(cfg.endpoints),
-            cfg.features_available(),
+            cfg.model_summary(),
         )
+        watch_task: Optional[asyncio.Task[None]] = None
+        if reloader is not None:
+            async def _watch_env() -> None:
+                while True:
+                    await asyncio.sleep(1.0)
+                    reloader.check_and_reload()
+
+            watch_task = asyncio.create_task(_watch_env())
         try:
             yield
         finally:
+            if watch_task is not None:
+                watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
             await runner.shutdown()
             if owns_http_client:
                 await shared_http.aclose()
@@ -77,7 +94,7 @@ def create_app(
         lifespan=lifespan,
     )
     fastapi_app.state.container = AppContainer(
-        settings=cfg,
+        settings_getter=settings_getter,
         sessions=store,
         rate_limiter=limiter,
         jobs=runner,
@@ -103,7 +120,7 @@ def create_app(
 
     @fastapi_app.exception_handler(Exception)
     async def unhandled_exc_handler(_request: Request, exc: Exception) -> JSONResponse:
-        secrets = [ep.api_key for ep in cfg.endpoints if ep.api_key]
+        secrets = [ep.api_key for ep in settings_getter().endpoints if ep.api_key]
         log.error("Unhandled backend error: %s: %s", type(exc).__name__, redact_sensitive(str(exc), secrets))
         return JSONResponse(status_code=500, content={"error": "Internal server error"})
 
@@ -112,7 +129,7 @@ def create_app(
     fastapi_app.include_router(guide.router, prefix="/api/v1")
     fastapi_app.include_router(jobs.router, prefix="/api/v1")
 
-    fastapi_app.add_middleware(SecurityMiddleware, settings_getter=lambda: cfg)
+    fastapi_app.add_middleware(SecurityMiddleware, settings_getter=settings_getter)
     return fastapi_app
 
 

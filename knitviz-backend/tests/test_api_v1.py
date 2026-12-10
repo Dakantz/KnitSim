@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 
@@ -198,6 +202,49 @@ class ApiV1Tests(unittest.IsolatedAsyncioTestCase):
             r_ok = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "fresh prompt"})
             self.assertEqual(r_ok.status_code, 200)
             self.assertEqual(r_ok.json()["reply"], "Recovered cleanly.")
+
+    async def test_live_env_file_change_switches_upstream_model_without_restart(self) -> None:
+        seen_models: list[str] = []
+
+        def capture_model(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen_models.append(body["model"])
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": f"used {body['model']}"}, "finish_reason": "stop"}]},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "KNITSIM_ENDPOINT_0_NAME=local\n"
+                "KNITSIM_ENDPOINT_0_API=http://127.0.0.1:9292/v1\n"
+                "KNITSIM_AGENT_MODELS=local/qwen4-35b-worker\n",
+                "utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                app = create_app(
+                    env_paths=[env_file],
+                    http_client=httpx.AsyncClient(transport=httpx.MockTransport(capture_model)),
+                )
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8090") as client:
+                    sid = (await client.post("/api/v1/sessions", json={})).json()["session_id"]
+                    r1 = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "hello"})
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(seen_models, ["qwen4-35b-worker"])
+
+                    # Edit `.env` while the server is running
+                    env_file.write_text(
+                        "KNITSIM_ENDPOINT_0_NAME=local\n"
+                        "KNITSIM_ENDPOINT_0_API=http://127.0.0.1:9292/v1\n"
+                        "KNITSIM_AGENT_MODELS=local/bonsai2.5-27b-worker\n",
+                        "utf-8",
+                    )
+                    os.utime(env_file, (env_file.stat().st_atime + 2, env_file.stat().st_mtime + 2))
+
+                    r2 = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "hello again"})
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertEqual(seen_models, ["qwen4-35b-worker", "bonsai2.5-27b-worker"])
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Awaitable, TypeVar
+from typing import Awaitable, Callable, TypeVar
 
 from fastapi import HTTPException, Request
 
@@ -48,11 +48,15 @@ async def run_until_disconnected(request: Request, coro: Awaitable[_T], *, poll_
 
 @dataclass
 class AppContainer:
-    settings: Settings
+    settings_getter: Callable[[], Settings]
     sessions: SessionStore
     rate_limiter: RateLimiter
     jobs: JobRunner
     llm: LlmClient
+
+    @property
+    def settings(self) -> Settings:
+        return self.settings_getter()
 
 
 def get_container(request: Request) -> AppContainer:

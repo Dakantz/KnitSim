@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Union
 
 import httpx
 
@@ -29,21 +29,27 @@ def _first_choice(payload: Any) -> dict[str, Any]:
 
 
 class LlmClient:
-    def __init__(self, http_client: httpx.AsyncClient, settings: Settings) -> None:
+    def __init__(
+        self,
+        http_client: httpx.AsyncClient,
+        settings: Union[Settings, Callable[[], Settings]],
+    ) -> None:
         self._http = http_client
-        self._settings = settings
+        self._get_settings: Callable[[], Settings] = settings if callable(settings) else (lambda: settings)
 
     @property
     def settings(self) -> Settings:
-        return self._settings
+        return self._get_settings()
 
     def _secrets(self) -> list[str]:
-        return [ep.api_key for ep in self._settings.endpoints if ep.api_key]
+        return [ep.api_key for ep in self.settings.endpoints if ep.api_key]
 
     def _headers(self, target: ResolvedTarget) -> dict[str, str]:
         return {"Authorization": f"Bearer {target.endpoint.api_key}"} if target.endpoint.api_key else {}
 
     async def _post_target(self, target: ResolvedTarget, body: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.settings
+        timeout = httpx.Timeout(cfg.upstream_timeout_s, connect=cfg.connect_timeout_s)
         payload = {**body, "model": target.model}
         if target.reasoning_effort:
             payload["reasoning_effort"] = target.reasoning_effort
@@ -52,6 +58,7 @@ class LlmClient:
             target.endpoint.chat_url,
             json=payload,
             headers=self._headers(target),
+            timeout=timeout,
         )
         # Official OpenAI strict json_schema rejects Pydantic schemas without additionalProperties=false on every node.
         # Retry once with strict=False so OpenAI works seamlessly without altering llama.cpp/vLLM defaults.
@@ -73,6 +80,7 @@ class LlmClient:
                 target.endpoint.chat_url,
                 json=relaxed,
                 headers=self._headers(target),
+                timeout=timeout,
             )
 
         if not (200 <= response.status_code < 300):
@@ -103,7 +111,7 @@ class LlmClient:
         gbnf_grammar: Optional[str] = None,
         tools: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
-        targets = self._settings.targets_for(feature)
+        targets = self.settings.targets_for(feature)
         if not targets:
             raise LlmNotConfiguredError(f"Feature '{feature}' is not configured on this server")
 
