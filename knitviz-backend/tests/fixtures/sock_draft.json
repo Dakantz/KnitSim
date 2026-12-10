@@ -1,0 +1,23 @@
+{
+  "name": "Striped sock",
+  "cast_on": 64,
+  "mode": "ROUND",
+  "color": "#c8a2c8",
+  "rows_per_10cm": 42,
+  "sections": [
+    { "kind": "color", "color": "#c8a2c8" },
+    { "kind": "rib", "times": 20, "knit": 2, "purl": 2 },
+    { "kind": "stripes", "colors": ["#c8a2c8", "#fffdd0"], "rows_each": 4 },
+    { "kind": "plain", "times": 48 },
+    { "kind": "color", "color": "#c8a2c8" },
+    { "kind": "skip", "note": "heel flap and heel turn (held stitches, short rows)" },
+    { "kind": "skip", "note": "pick up 16 stitches along each heel-flap edge" },
+    { "kind": "stripes", "colors": ["#c8a2c8", "#fffdd0"], "rows_each": 4 },
+    { "kind": "decrease", "from": 82, "to": 64, "per_round": 2, "every": 2, "style": "paired", "keep_center": 32 },
+    { "kind": "plain", "length_cm": 15 },
+    { "kind": "color", "color": "#c8a2c8" },
+    { "kind": "decrease", "to": 36, "per_round": 4, "every": 2 },
+    { "kind": "decrease", "to": 4, "per_round": 4, "every": 1 },
+    { "kind": "bind_off" }
+  ]
+}
