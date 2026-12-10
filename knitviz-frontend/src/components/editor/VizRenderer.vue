@@ -1,31 +1,37 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import * as THREE from "three";
-import type { VizStatus } from "@/components/editor/editor.types";
-import { snapshotToGraph, type GraphSnapshot } from "@/knitgraph/snapshot";
-import { PatternViz3D } from "@/knitgraph/3d/viz";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Move, RotateCcw, Rotate3d, Scale3d } from "@lucide/vue";
+import { snapshotToGraph, type GraphSnapshot } from "@/knitgraph/snapshot";
+import { PatternViz3D } from "@/knitgraph/3d/viz";
 import { frontViewFrameOptions, PreviewOrbit } from "@/three/previewOrbit";
 import { applyPreviewEnvironment, createPreviewFloor } from "@/three/previewFloor";
 import type { VizRendererStage } from "@/three/vizRendererStage";
+import type { VizStatus } from "@/components/editor/editor.types";
+import { Button } from "@/components/ui/button";
+import { useI18n } from "@/i18n";
 
 const initialStatus: VizStatus = {
   isLoading: false,
   isReady: false,
   isRunning: false,
-  isCancelling: false,
   step: 0,
   accDelta: 0,
 };
 
-const CANCEL_TIMEOUT_MS = 800;
 const HUMAN_REFERENCE_WIDTH = 12;
 
 type TransformSnapshot = {
   position: THREE.Vector3;
   rotation: THREE.Euler;
   scale: THREE.Vector3;
+};
+
+type ViewSnapshot = {
+  position: THREE.Vector3;
+  target: THREE.Vector3;
 };
 
 const snapshotTransform = (object: THREE.Object3D): TransformSnapshot => ({
@@ -41,15 +47,22 @@ const restoreTransform = (object: THREE.Object3D, snapshot: TransformSnapshot) =
   object.updateMatrixWorld(true);
 };
 
-const props = defineProps<{
-  showHumanTarget?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    showHumanTarget?: boolean;
+    gizmosVisible?: boolean;
+  }>(),
+  { showHumanTarget: false, gizmosVisible: true },
+);
 
 const emit = defineEmits<{
   (e: "status", payload: VizStatus): void;
   (e: "viz-ready", payload: PatternViz3D): void;
   (e: "error", payload: string): void;
+  (e: "viewport-change"): void;
 }>();
+
+const { t } = useI18n();
 
 const toErrorMessage = (error: unknown, fallback: string) => {
   if (error instanceof Error && error.message) {
@@ -68,6 +81,8 @@ const emitError = (context: string, error: unknown) => {
   emit("error", `${context}: ${reason}`);
 };
 
+const hasWebGpu = () => typeof navigator !== "undefined" && Boolean((navigator as Navigator & { gpu?: unknown }).gpu);
+
 const containerRef = ref<HTMLElement | null>(null);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 
@@ -75,10 +90,10 @@ const hostId = `pattern_viz_${Math.random().toString(36).slice(2, 9)}`;
 const resizeObserver = ref<ResizeObserver | null>(null);
 const isMounted = ref(false);
 const viz = shallowRef<PatternViz3D | null>(null);
-const cancelTimeoutId = ref<number | null>(null);
 const simulationFrameId = ref<number | null>(null);
 const simulationRunning = ref(false);
 const simulationStepCount = ref(0);
+const webGpuUnavailable = ref(false);
 
 let sharedStage: VizRendererStage | null = null;
 let humanTarget: THREE.Object3D | null = null;
@@ -94,18 +109,26 @@ const humanModelCenter = new THREE.Vector3();
 let humanModelWidth = 0;
 let humanModelHeight = 0;
 let transformControls: TransformControls | null = null;
-const gizmosVisible = ref(true);
+// Set while a gizmo drag is in progress and for the click event that immediately follows it.
+let transformInteraction = false;
+// User-applied transforms survive live pattern rebuilds until explicitly reset.
+let userKnitTransform: TransformSnapshot | null = null;
+let userHumanTransformed = false;
+// Camera is auto-framed only on the first render of a run, on target toggles and on explicit resets.
+let hasFramedPreview = false;
+let waitingForHost = false;
+
 const gizmoTarget = ref<"human" | "knit">("knit");
 const gizmoMode = ref<"translate" | "rotate" | "scale">("translate");
-const gizmoTargets = [
-  { value: "knit", label: "Knitted pattern" },
-  { value: "human", label: "Human bust" },
-] as const;
-const gizmoModes = [
-  { value: "translate", label: "Move" },
-  { value: "rotate", label: "Rotate" },
-  { value: "scale", label: "Scale" },
-] as const;
+const gizmoTargets = computed(() => [
+  { value: "knit" as const, label: t("preview.targetKnit") },
+  { value: "human" as const, label: t("preview.targetHuman") },
+]);
+const gizmoModes = computed(() => [
+  { value: "translate" as const, label: t("gizmo.move"), icon: Move },
+  { value: "rotate" as const, label: t("gizmo.rotate"), icon: Rotate3d },
+  { value: "scale" as const, label: t("gizmo.scale"), icon: Scale3d },
+]);
 const isCanvasVisible = ref(false);
 
 const runId = ref(0);
@@ -124,6 +147,27 @@ const stopSimulationLoop = () => {
 
 const cloneInitialStatus = (): VizStatus => ({ ...initialStatus });
 
+const renderStage = () => sharedStage?.render();
+
+const notifyViewportChange = () => {
+  renderStage();
+  emit("viewport-change");
+};
+
+const saveView = (): ViewSnapshot | null =>
+  sharedStage
+    ? { position: sharedStage.camera.position.clone(), target: sharedStage.controls.target.clone() }
+    : null;
+
+const restoreView = (view: ViewSnapshot) => {
+  if (!sharedStage) return;
+  sharedStage.camera.position.copy(view.position);
+  sharedStage.controls.target.copy(view.target);
+  sharedStage.controls.update();
+  sharedStage.setViewDistance(view.position.distanceTo(view.target));
+  sharedStage.render();
+};
+
 const disposeHumanTarget = () => {
   if (humanTarget) {
     sharedStage?.scene.remove(humanTransformRoot ?? humanTarget);
@@ -138,54 +182,72 @@ const disposeHumanTarget = () => {
 };
 
 const selectedTransformTarget = () =>
-  gizmoTarget.value === "human" ? humanTransformRoot : knitTransformRoot;
+  props.showHumanTarget && gizmoTarget.value === "human" ? humanTransformRoot : knitTransformRoot;
+
+const hasTransformTarget = ref(false);
 
 const updateTransformTarget = () => {
   if (!transformControls) return;
-  const target = props.showHumanTarget ? selectedTransformTarget() : knitTransformRoot;
+  const target = selectedTransformTarget();
   if (target) transformControls.attach(target);
   else transformControls.detach();
+  hasTransformTarget.value = Boolean(target);
   transformControls.setSpace("world");
   transformControls.setMode(gizmoMode.value);
-  sharedStage?.render();
+  renderStage();
+};
+
+const detachKnitTransformRoot = () => {
+  if (transformControls?.object === knitTransformRoot) transformControls.detach();
+  viz.value?.contentRoot.removeFromParent();
+  knitTransformRoot?.removeFromParent();
+  knitTransformRoot = null;
+  hasTransformTarget.value = false;
 };
 
 const resetSelectedTransform = () => {
   if (props.showHumanTarget && gizmoTarget.value === "human") {
+    userHumanTransformed = false;
     if (humanTransformRoot && humanBaseTransform) restoreTransform(humanTransformRoot, humanBaseTransform);
   } else if (knitTransformRoot && knitBaseTransform) {
+    userKnitTransform = null;
     restoreTransform(knitTransformRoot, knitBaseTransform);
     const contentRoot = viz.value?.contentRoot;
     if (contentRoot && knitContentBaseTransform) restoreTransform(contentRoot, knitContentBaseTransform);
   }
-  sharedStage?.render();
+  notifyViewportChange();
 };
 
 const panPreview = (horizontal: number, vertical: number) => {
   sharedStage?.controls.panScreen(horizontal, vertical);
+  notifyViewportChange();
+};
+
+const rememberUserTransform = () => {
+  const target = transformControls?.object;
+  if (!target) return;
+  if (target === knitTransformRoot) userKnitTransform = snapshotTransform(target);
+  else if (target === humanTransformRoot) userHumanTransformed = true;
 };
 
 const keepTransformAboveFloor = () => {
-  if (gizmoMode.value !== "translate") {
-    sharedStage?.render();
-    return;
-  }
   const target = transformControls?.object;
-  if (!target) return;
-  target.updateMatrixWorld(true);
-  const bounds = new THREE.Box3().setFromObject(target);
-  const floorHeight = sharedStage?.floor.group.position.y ?? 0;
-  if (!bounds.isEmpty() && bounds.min.y < floorHeight) {
-    target.position.y += floorHeight - bounds.min.y;
+  if (target && gizmoMode.value === "translate") {
     target.updateMatrixWorld(true);
+    const bounds = new THREE.Box3().setFromObject(target);
+    const floorHeight = sharedStage?.floor.group.position.y ?? 0;
+    if (!bounds.isEmpty() && bounds.min.y < floorHeight) {
+      target.position.y += floorHeight - bounds.min.y;
+      target.updateMatrixWorld(true);
+    }
   }
-  sharedStage?.render();
+  rememberUserTransform();
+  renderStage();
 };
 
 const centerKnitTransform = (currentViz: PatternViz3D) => {
   if (!sharedStage) return;
-  humanTargetNeedsKnitAlignment = true;
-  if (knitTransformRoot) sharedStage.scene.remove(knitTransformRoot);
+  detachKnitTransformRoot();
   const contentRoot = currentViz.contentRoot;
   contentRoot.position.set(0, 0, 0);
   contentRoot.updateMatrixWorld(true);
@@ -198,7 +260,7 @@ const centerKnitTransform = (currentViz: PatternViz3D) => {
   }
   if (bounds.isEmpty()) return;
   const center = bounds.getCenter(new THREE.Vector3());
-  sharedStage.scene.remove(contentRoot);
+  contentRoot.removeFromParent();
   knitTransformRoot = new THREE.Group();
   knitTransformRoot.name = "knit-pattern-transform";
   knitTransformRoot.position.copy(center);
@@ -228,11 +290,15 @@ const alignHumanTargetToKnit = () => {
   const knitCenter = knitBounds.getCenter(new THREE.Vector3());
   const floorY = sharedStage?.floor.group.position.y ?? knitBounds.min.y;
   const humanY = floorY + (humanModelHeight * scale) / 2;
-  humanTransformRoot.position.set(knitCenter.x, humanY, knitCenter.z);
-  humanTransformRoot.rotation.set(0, 0, 0);
-  humanTransformRoot.scale.set(1, 1, 1);
-  humanTransformRoot.updateMatrixWorld(true);
+  const alignedHuman = new THREE.Vector3(knitCenter.x, humanY, knitCenter.z);
+  if (!userHumanTransformed) {
+    humanTransformRoot.position.copy(alignedHuman);
+    humanTransformRoot.rotation.set(0, 0, 0);
+    humanTransformRoot.scale.set(1, 1, 1);
+    humanTransformRoot.updateMatrixWorld(true);
+  }
 
+  // A short, even round tube reads as a collar: lift it to the bust's neck height.
   const rowLengths = currentViz.graph.row_length_list;
   const isShortTube =
     currentViz.graph.round &&
@@ -246,36 +312,52 @@ const alignHumanTargetToKnit = () => {
     knitBaseTransform = snapshotTransform(knitTransformRoot);
   }
 
-  humanBaseTransform = snapshotTransform(humanTransformRoot);
+  humanBaseTransform = {
+    position: alignedHuman,
+    rotation: new THREE.Euler(0, 0, 0),
+    scale: new THREE.Vector3(1, 1, 1),
+  };
   humanTargetNeedsKnitAlignment = false;
   return true;
+};
+
+const applyUserKnitTransform = () => {
+  if (knitTransformRoot && userKnitTransform) restoreTransform(knitTransformRoot, userKnitTransform);
 };
 
 const framePreviewContents = () => {
   if (!sharedStage || !viz.value) return;
 
   const bounds = viz.value.graphBounds();
-  if (humanTransformRoot) {
+  if (humanTransformRoot?.visible) {
     humanTransformRoot.updateMatrixWorld(true);
     bounds.union(new THREE.Box3().setFromObject(humanTransformRoot));
   }
   if (!bounds.isEmpty()) sharedStage.frame(bounds, frontViewFrameOptions());
+  hasFramedPreview = true;
+};
+
+const resetView = () => {
+  framePreviewContents();
+  emit("viewport-change");
 };
 
 const setCanvasVisible = (isVisible: boolean) => {
   isCanvasVisible.value = isVisible;
   if (isVisible) {
-    void nextTick(() => sharedStage?.render());
+    void nextTick(() => {
+      sharedStage?.resize();
+      renderStage();
+    });
   }
 };
 
 const setGizmosVisible = (visible: boolean) => {
-  gizmosVisible.value = visible;
   if (transformControls) {
     transformControls.enabled = visible;
     transformControls.getHelper().visible = visible;
   }
-  sharedStage?.render();
+  renderStage();
 };
 
 const emitStatus = () => {
@@ -322,6 +404,7 @@ const createSharedStage = (): VizRendererStage | null => {
         applyPreviewEnvironment(scene, camera.position.distanceTo(orbitRef.target));
       }
       renderer.render(scene, camera);
+      emit("viewport-change");
     },
   });
   orbitRef = controls;
@@ -363,7 +446,7 @@ const createSharedStage = (): VizRendererStage | null => {
 
 const syncHumanTarget = () => {
   if (!sharedStage) return;
-  if (viz.value && !humanTarget && !humanLoadPromise) {
+  if (props.showHumanTarget && viz.value && !humanTarget && !humanLoadPromise) {
     humanTargetMaterial = new THREE.MeshStandardMaterial({
       color: 0x71858b,
       roughness: 0.65,
@@ -399,6 +482,7 @@ const syncHumanTarget = () => {
         humanTarget.position.copy(humanModelCenter).negate();
         humanTransformRoot.add(humanTarget);
         sharedStage.scene.add(humanTransformRoot);
+        humanTargetNeedsKnitAlignment = true;
         syncHumanTarget();
       })
       .catch((error: unknown) => {
@@ -414,8 +498,7 @@ const syncHumanTarget = () => {
   }
   const showHuman = Boolean(props.showHumanTarget && viz.value);
   if (humanTransformRoot) humanTransformRoot.visible = showHuman;
-  if (humanTarget) humanTarget.visible = true;
-  if (humanTargetNeedsKnitAlignment) alignHumanTargetToKnit();
+  if (humanTargetNeedsKnitAlignment && alignHumanTargetToKnit()) applyUserKnitTransform();
 
   setCanvasVisible(Boolean(viz.value));
   updateTransformTarget();
@@ -437,10 +520,39 @@ const disposeSharedStage = () => {
   sharedStage = null;
 };
 
+const createTransformControls = (stage: VizRendererStage) => {
+  const controls = new TransformControls(stage.camera, stage.canvas);
+  controls.setSize(0.8);
+  const gizmoHelper = controls.getHelper();
+  gizmoHelper.name = "transform-gizmo";
+  gizmoHelper.visible = props.gizmosVisible;
+  stage.scene.add(gizmoHelper);
+  controls.enabled = props.gizmosVisible;
+  controls.addEventListener("dragging-changed", (event) => {
+    const dragging = Boolean(event.value);
+    stage.controls.enabled = !dragging && !(viz.value?.isDrawingMode ?? false);
+    if (dragging) {
+      transformInteraction = true;
+    } else {
+      // The browser fires `click` right after `pointerup`; keep the guard up until it has been handled.
+      window.setTimeout(() => (transformInteraction = false), 0);
+    }
+  });
+  controls.addEventListener("objectChange", keepTransformAboveFloor);
+  controls.addEventListener("change", notifyViewportChange);
+  return controls;
+};
+
 onMounted(() => {
   isMounted.value = true;
 
   if (!containerRef.value) {
+    return;
+  }
+
+  if (!hasWebGpu()) {
+    webGpuUnavailable.value = true;
+    emitStatus();
     return;
   }
 
@@ -449,21 +561,17 @@ onMounted(() => {
     emitError("Preview failed", "VizRenderer could not create its shared 3D stage");
     return;
   }
-  transformControls = new TransformControls(sharedStage.camera, sharedStage.canvas);
-  transformControls.setSize(0.8);
-  const gizmoHelper = transformControls.getHelper();
-  gizmoHelper.visible = gizmosVisible.value;
-  sharedStage.scene.add(gizmoHelper);
-  transformControls.enabled = gizmosVisible.value;
-  transformControls.addEventListener("dragging-changed", (event) => {
-    if (sharedStage) sharedStage.controls.enabled = !event.value;
-  });
-  transformControls.addEventListener("objectChange", keepTransformAboveFloor);
-  transformControls.addEventListener("change", () => sharedStage?.render());
-  syncHumanTarget();
+  transformControls = createTransformControls(sharedStage);
 
   resizeObserver.value = new ResizeObserver(() => {
-    sharedStage?.resize();
+    if (viz.value) {
+      viz.value.resize();
+      emit("viewport-change");
+    } else if (waitingForHost && currentRunSnapshot.value && isHostReady()) {
+      startRun(currentRunSnapshot.value);
+    } else {
+      sharedStage?.resize();
+    }
   });
 
   resizeObserver.value.observe(containerRef.value);
@@ -476,7 +584,21 @@ onMounted(() => {
   }
 });
 
+const disposeViz = () => {
+  stopSimulationLoop();
+  detachKnitTransformRoot();
+  if (viz.value) {
+    viz.value.dispose();
+    viz.value = null;
+  }
+};
+
 const startRun = (snapshot: GraphSnapshot) => {
+  if (webGpuUnavailable.value) {
+    setStatus(cloneInitialStatus());
+    return;
+  }
+
   if (snapshot.nodes.length === 0) {
     setCanvasVisible(false);
     setStatus(cloneInitialStatus());
@@ -489,15 +611,11 @@ const startRun = (snapshot: GraphSnapshot) => {
   }
 
   runId.value += 1;
+  waitingForHost = false;
   const currentRunId = runId.value;
   currentRunSnapshot.value = cloneSnapshot(snapshot);
-  setCanvasVisible(true);
-  if (viz.value) {
-    if (knitTransformRoot) sharedStage?.scene.remove(knitTransformRoot);
-    knitTransformRoot = null;
-    viz.value.dispose();
-    viz.value = null;
-  }
+  const preservedView = hasFramedPreview ? saveView() : null;
+  disposeViz();
 
   setStatusLoading();
 
@@ -506,25 +624,28 @@ const startRun = (snapshot: GraphSnapshot) => {
     setStatus(cloneInitialStatus());
     return;
   }
-  void createRendererWithoutWorker(currentSnapshot).then((isRendererReady) => {
-    if (runId.value !== currentRunId) {
-      return;
-    }
-    if (!isRendererReady) {
+  void createRenderer(currentSnapshot, currentRunId, preservedView)
+    .then((isRendererReady) => {
+      if (runId.value !== currentRunId) {
+        return;
+      }
+      if (!isRendererReady) {
+        setStatus(cloneInitialStatus());
+        return;
+      }
+      setStatusReady();
+    })
+    .catch((error) => {
+      if (runId.value !== currentRunId) {
+        return;
+      }
+      console.error("Failed to create renderer:", error);
       setCanvasVisible(false);
+      // navigator.gpu can exist without a usable adapter; show the same panel state as a missing API.
+      if (/webgpu/i.test(toErrorMessage(error, ""))) webGpuUnavailable.value = true;
+      emitError("Render failed", error);
       setStatus(cloneInitialStatus());
-      return;
-    }
-    setStatusReady();
-  }).catch((error) => {
-    if (runId.value !== currentRunId) {
-      return;
-    }
-    console.error("Failed to create renderer:", error);
-    setCanvasVisible(false);
-    emitError("Render failed", error);
-    setStatus(cloneInitialStatus());
-  });
+    });
 };
 
 const cancelRun = () => {
@@ -532,10 +653,6 @@ const cancelRun = () => {
     return;
   }
   runId.value += 1;
-  clearCancelTimeout();
-  setStatus({
-    isCancelling: true,
-  });
   clearRunState();
 };
 
@@ -558,6 +675,7 @@ const startSimulation = (timeStep: number) => {
   const normalizedTimeStepMs = Number.isFinite(timeStep) && timeStep > 0 ? timeStep : 100;
   const physicsDelta = 0.1;
   let lastStepAt = performance.now();
+  let stepInFlight = false;
   simulationRunning.value = true;
   simulationStepCount.value = status.step;
 
@@ -565,7 +683,7 @@ const startSimulation = (timeStep: number) => {
     isRunning: true,
   });
 
-  const tick = async (now: number) => {
+  const tick = (now: number) => {
     if (!viz.value || !simulationRunning.value) {
       stopSimulationLoop();
       setStatus({
@@ -575,28 +693,41 @@ const startSimulation = (timeStep: number) => {
     }
 
     const elapsed = now - lastStepAt;
-    if (elapsed >= normalizedTimeStepMs) {
+    if (elapsed >= normalizedTimeStepMs && !stepInFlight) {
       lastStepAt = now;
-      try {
-        const accDeltaRaw = await viz.value.stepSim(physicsDelta);
-        if (typeof accDeltaRaw !== "number" || !Number.isFinite(accDeltaRaw)) {
-          throw new Error("Simulation produced an invalid physics state.");
-        }
-        simulationStepCount.value += 1;
-        setStatus({
-          isRunning: true,
-          step: simulationStepCount.value,
-          accDelta: accDeltaRaw,
+      stepInFlight = true;
+      const steppedViz = viz.value;
+      steppedViz
+        .stepSim(physicsDelta)
+        .then((accDeltaRaw) => {
+          if (viz.value !== steppedViz || !simulationRunning.value) {
+            return;
+          }
+          if (typeof accDeltaRaw !== "number" || !Number.isFinite(accDeltaRaw)) {
+            throw new Error("Simulation produced an invalid physics state.");
+          }
+          simulationStepCount.value += 1;
+          setStatus({
+            isRunning: true,
+            step: simulationStepCount.value,
+            accDelta: accDeltaRaw,
+          });
+          emit("viewport-change");
+        })
+        .catch((error) => {
+          if (viz.value !== steppedViz) {
+            return;
+          }
+          console.error("Simulation step failed:", error);
+          emitError("Simulation failed", error);
+          stopSimulationLoop();
+          setStatus({
+            isRunning: false,
+          });
+        })
+        .finally(() => {
+          stepInFlight = false;
         });
-      } catch (error) {
-        console.error("Simulation step failed:", error);
-        emitError("Simulation failed", error);
-        stopSimulationLoop();
-        setStatus({
-          isRunning: false,
-        });
-        return;
-      }
     }
 
     simulationFrameId.value = window.requestAnimationFrame(tick);
@@ -623,22 +754,12 @@ const toggleSimulation = (timeStep: number) => {
   startSimulation(timeStep);
 };
 
-const clearCancelTimeout = () => {
-  if (cancelTimeoutId.value === null) {
-    return;
-  }
-
-  window.clearTimeout(cancelTimeoutId.value);
-  cancelTimeoutId.value = null;
-};
-
 const setStatus = (patch: Partial<VizStatus>) => {
   Object.assign(status, patch);
   emitStatus();
 };
 
 const setStatusLoading = () => {
-  clearCancelTimeout();
   setStatus({
     ...cloneInitialStatus(),
     isLoading: true,
@@ -646,7 +767,6 @@ const setStatusLoading = () => {
 };
 
 const setStatusReady = () => {
-  clearCancelTimeout();
   setStatus({
     ...cloneInitialStatus(),
     isReady: true,
@@ -658,14 +778,8 @@ const cloneSnapshot = (snapshot: GraphSnapshot) => {
 };
 
 const clearRunState = (clearSnapshot = true) => {
-  clearCancelTimeout();
-  stopSimulationLoop();
-  if (knitTransformRoot) sharedStage?.scene.remove(knitTransformRoot);
-  knitTransformRoot = null;
-  if (viz.value) {
-    viz.value.dispose();
-    viz.value = null;
-  }
+  disposeViz();
+  hasFramedPreview = false;
   updateTransformTarget();
   setCanvasVisible(false);
 
@@ -700,16 +814,17 @@ const waitForHostToStart = async () => {
   return false;
 };
 
-const createRendererWithoutWorker = async (snapshot: GraphSnapshot) => {
-  if (!(await waitForHostToStart()) || !canvasRef.value || !sharedStage) {
+const createRenderer = async (snapshot: GraphSnapshot, startedRunId: number, preservedView: ViewSnapshot | null) => {
+  if (!(await waitForHostToStart())) {
+    waitingForHost = true;
+    return false;
+  }
+  if (!canvasRef.value || !sharedStage || runId.value !== startedRunId) {
     return false;
   }
   const stage = sharedStage;
 
-  if (viz.value) {
-    viz.value.dispose();
-    viz.value = null;
-  }
+  setCanvasVisible(true);
   const graph = snapshotToGraph(snapshot);
   const nextViz = new PatternViz3D(`#${hostId}`, graph, {
     stage,
@@ -717,15 +832,28 @@ const createRendererWithoutWorker = async (snapshot: GraphSnapshot) => {
   });
   try {
     await nextViz.computeKnits();
+    if (runId.value !== startedRunId) {
+      nextViz.dispose();
+      return false;
+    }
     nextViz.resize();
+    nextViz.clickGuard = () =>
+      transformInteraction || Boolean(transformControls?.dragging) || (transformControls?.enabled === true && transformControls.axis !== null);
     viz.value = nextViz;
     centerKnitTransform(nextViz);
+    applyUserKnitTransform();
     humanTargetNeedsKnitAlignment = true;
     syncHumanTarget();
     if (humanLoadPromise) await humanLoadPromise;
-    framePreviewContents();
+    if (viz.value !== nextViz) return false;
+    if (preservedView) restoreView(preservedView);
+    else framePreviewContents();
   } catch (error) {
-    nextViz.dispose();
+    if (viz.value === nextViz) {
+      disposeViz();
+    } else {
+      nextViz.dispose();
+    }
     throw error;
   }
   emit("viz-ready", nextViz);
@@ -734,12 +862,16 @@ const createRendererWithoutWorker = async (snapshot: GraphSnapshot) => {
 
 watch(
   () => props.showHumanTarget,
-  () => {
+  async () => {
     syncHumanTarget();
+    if (humanLoadPromise) await humanLoadPromise;
     framePreviewContents();
+    emit("viewport-change");
   },
   { flush: "post" },
 );
+
+watch(() => props.gizmosVisible, setGizmosVisible);
 
 watch([gizmoTarget, gizmoMode], updateTransformTarget);
 
@@ -749,10 +881,10 @@ onBeforeUnmount(() => {
     resizeObserver.value.disconnect();
     resizeObserver.value = null;
   }
-  clearCancelTimeout();
   stopSimulationLoop();
   disposeHumanTarget();
   cancelRun();
+  disposeViz();
   disposeSharedStage();
 });
 
@@ -763,61 +895,83 @@ defineExpose({
   startSimulation,
   stopSimulation,
   toggleSimulation,
-  setGizmosVisible,
-  // No direct expose for dispose/resize; use viz.value methods if needed
+  resetView,
   getStatus: () => status,
   getViz: () => viz.value,
 });
 </script>
 
 <template>
-  <div class="viz-renderer" ref="containerRef">
+  <div class="viz-renderer @container rounded-md" ref="containerRef">
     <div :id="hostId" class="viz-host">
       <canvas ref="canvasRef" class="shared-viz-canvas" :class="{ hidden: !isCanvasVisible }"></canvas>
     </div>
-    <div class="gizmo-toolbar" v-if="isCanvasVisible" aria-label="Preview controls">
-      <div class="gizmo-toolbar-main" v-if="gizmosVisible">
-        <div v-if="showHumanTarget" class="gizmo-target" role="group" aria-label="Object to transform">
-          <button
+    <div
+      v-if="webGpuUnavailable"
+      role="status"
+      aria-live="polite"
+      class="absolute inset-0 z-5 flex flex-col items-center justify-center gap-1.5 bg-muted/40 p-6 text-center"
+    >
+      <span class="text-sm font-medium text-foreground">{{ t("preview.webgpuUnavailableTitle") }}</span>
+      <span class="max-w-sm text-xs text-muted-foreground">{{ t("preview.webgpuUnavailableHint") }}</span>
+    </div>
+    <div
+      v-if="isCanvasVisible"
+      class="pointer-events-none absolute inset-x-2 bottom-2 z-4 flex items-end justify-between gap-2"
+      :aria-label="t('gizmo.toolbar')"
+    >
+      <div
+        class="pointer-events-auto grid shrink-0 grid-cols-3 grid-rows-3 gap-0.5 rounded-xl border border-border/80 bg-background/90 p-1 shadow-sm backdrop-blur-sm"
+        role="group"
+        :aria-label="t('gizmo.pan')"
+      >
+        <span></span>
+        <Button size="icon-xs" variant="ghost" :aria-label="t('gizmo.panUp')" :title="t('gizmo.panUp')" @click="panPreview(0, 1)"><ChevronUp /></Button>
+        <span></span>
+        <Button size="icon-xs" variant="ghost" :aria-label="t('gizmo.panLeft')" :title="t('gizmo.panLeft')" @click="panPreview(-1, 0)"><ChevronLeft /></Button>
+        <span class="size-1.5 place-self-center rounded-full bg-border" aria-hidden="true"></span>
+        <Button size="icon-xs" variant="ghost" :aria-label="t('gizmo.panRight')" :title="t('gizmo.panRight')" @click="panPreview(1, 0)"><ChevronRight /></Button>
+        <span></span>
+        <Button size="icon-xs" variant="ghost" :aria-label="t('gizmo.panDown')" :title="t('gizmo.panDown')" @click="panPreview(0, -1)"><ChevronDown /></Button>
+        <span></span>
+      </div>
+      <div
+        v-if="gizmosVisible"
+        class="pointer-events-auto ms-auto flex min-w-0 flex-wrap items-center justify-end gap-1 rounded-xl border border-border/80 bg-background/90 p-1 shadow-sm backdrop-blur-sm"
+      >
+        <div v-if="showHumanTarget" class="flex items-center gap-1 border-e pe-1" role="group" :aria-label="t('gizmo.object')">
+          <Button
             v-for="target in gizmoTargets"
             :key="target.value"
-            type="button"
-            :class="{ active: gizmoTarget === target.value }"
+            size="xs"
+            :variant="gizmoTarget === target.value ? 'secondary' : 'ghost'"
             :aria-pressed="gizmoTarget === target.value"
             @click="gizmoTarget = target.value"
           >
             {{ target.label }}
-          </button>
+          </Button>
         </div>
-        <button
+        <Button
           v-for="mode in gizmoModes"
           :key="mode.value"
-          type="button"
-          :class="{ active: gizmoMode === mode.value }"
+          size="xs"
+          :variant="gizmoMode === mode.value ? 'secondary' : 'ghost'"
           :aria-pressed="gizmoMode === mode.value"
+          :title="mode.label"
           @click="gizmoMode = mode.value"
         >
-          {{ mode.label }}
-        </button>
-        <button type="button" :disabled="!selectedTransformTarget()" @click="resetSelectedTransform">
-          Reset Transform
-        </button>
-      </div>
-      <div class="camera-pad" role="group" aria-label="Pan camera view">
-        <span></span>
-        <button type="button" aria-label="Pan view up" title="Pan view up" @click="panPreview(0, 1)">▲</button>
-        <span></span>
-        <button type="button" aria-label="Pan view left" title="Pan view left" @click="panPreview(-1, 0)">◀</button>
-        <span class="camera-pad-center" aria-hidden="true"></span>
-        <button type="button" aria-label="Pan view right" title="Pan view right" @click="panPreview(1, 0)">▶</button>
-        <span></span>
-        <button type="button" aria-label="Pan view down" title="Pan view down" @click="panPreview(0, -1)">▼</button>
-        <span></span>
+          <component :is="mode.icon" />
+          <span class="hidden @md:inline">{{ mode.label }}</span>
+        </Button>
+        <Button size="xs" variant="outline" :disabled="!hasTransformTarget" @click="resetSelectedTransform">
+          <RotateCcw />
+          <span class="hidden @sm:inline">{{ t("gizmo.resetTransform") }}</span>
+        </Button>
       </div>
     </div>
-    <div class="viz-loading" v-if="status.isLoading || status.isCancelling">
-      <div class="spinner"></div>
-      <span>{{ status.isCancelling ? "Cancelling..." : "Preparing graph..." }}</span>
+    <div v-if="status.isLoading" role="status" aria-live="polite" class="viz-loading">
+      <div class="spinner" aria-hidden="true"></div>
+      <span class="text-xs text-muted-foreground">{{ t("preview.preparingGraph") }}</span>
     </div>
   </div>
 </template>
@@ -831,7 +985,6 @@ defineExpose({
   display: flex;
   flex-direction: column;
   border: var(--border-container);
-  padding-right: 1px;
   overflow: hidden;
 }
 
@@ -842,105 +995,11 @@ defineExpose({
   min-height: 0;
 }
 
-.gizmo-toolbar {
-  position: absolute;
-  inset: 0;
-  z-index: 4;
-  pointer-events: none;
-}
-
-.gizmo-toolbar-main {
-  position: absolute;
-  right: 0.7rem;
-  bottom: 0.7rem;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  max-width: calc(100% - 6rem);
-  padding: 0.4rem;
-  border: 1px solid var(--color-border);
-  border-radius: 0.35rem;
-  background: rgb(255 255 255 / 92%);
-  box-shadow: 0 1px 5px rgb(0 0 0 / 12%);
-  pointer-events: auto;
-}
-
-.gizmo-toolbar button,
-.gizmo-target button {
-  min-height: 2rem;
-  padding: 0.25rem 0.55rem;
-  border: 1px solid var(--color-border);
-  border-radius: 0.25rem;
-  background: var(--color-background);
-  color: var(--color-text);
-  cursor: pointer;
-}
-
-.gizmo-toolbar button.active {
-  background: var(--color-background-mute);
-  border-color: var(--color-heading);
-}
-
-.gizmo-target {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  margin-right: 0.2rem;
-}
-
-.camera-pad {
-  position: absolute;
-  left: 0.7rem;
-  bottom: 0.7rem;
-  display: grid;
-  grid-template-columns: repeat(3, 2rem);
-  grid-template-rows: repeat(3, 2rem);
-  gap: 0.12rem;
-  padding: 0.4rem;
-  border: 1px solid var(--color-border);
-  border-radius: 0.35rem;
-  background: rgb(255 255 255 / 92%);
-  box-shadow: 0 1px 5px rgb(0 0 0 / 12%);
-  pointer-events: auto;
-}
-
-.camera-pad button {
-  min-height: 0;
-  padding: 0;
-  font-size: 0.8rem;
-  line-height: 1;
-}
-
-.camera-pad-center {
-  align-self: center;
-  justify-self: center;
-  width: 0.35rem;
-  height: 0.35rem;
-  border-radius: 50%;
-  background: var(--color-border);
-}
-
 .shared-viz-canvas {
   display: block;
   width: 100%;
   height: 100%;
   background: var(--color-background-soft);
-}
-
-.hidden {
-  display: none !important;
-}
-
-:deep(.threed_graph) {
-  width: 100%;
-  height: 100%;
-}
-
-:deep(.threed_graph canvas) {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .viz-loading {
@@ -962,6 +1021,12 @@ defineExpose({
   border-top-color: var(--color-heading);
   border-radius: 50%;
   animation: spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
 }
 
 @keyframes spin {

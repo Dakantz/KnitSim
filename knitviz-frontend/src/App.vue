@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { RouterLink, RouterView } from "vue-router";
+import { computed } from "vue";
+import { RouterLink, RouterView, useRoute } from "vue-router";
 import { ROUTE_PATHS } from "@/constants/routes";
+
+const route = useRoute();
+const isStudio = computed(() => route.name === "viz");
 </script>
 
 <template>
-  <div class="app">
-    <header class="app-header">
+  <div class="app" :class="{ 'p-0!': isStudio }">
+    <header class="app-header" v-if="!isStudio">
       <h1 class="heading">KnitSim</h1>
       <div class="header-nav">
         <nav>
@@ -22,15 +26,6 @@ import { ROUTE_PATHS } from "@/constants/routes";
 </template>
 
 <style>
-body {
-  font-family: "Roboto Mono", monospace;
-  margin: 0;
-}
-
-text {
-  font-family: "Roboto Mono", monospace;
-}
-
 .app {
   min-height: 100vh;
   display: flex;

@@ -5,12 +5,14 @@ import {
   KnitNode,
   KnitNodeType,
   KnitSide,
+  type KnitLean,
   type YarnSpec,
 } from "@/knitgraph";
 
 export type GraphNodeSnapshot = {
   id: number;
-  lineNumber: number;
+  blockId: string | null;
+  iterations: number[];
   rowNumber: number;
   colNumber: number;
   type: KnitNodeType;
@@ -19,6 +21,7 @@ export type GraphNodeSnapshot = {
   startOfRow: boolean;
   side: KnitSide;
   previousNodeId: number | null;
+  lean: KnitLean;
 };
 
 export type GraphEdgeSnapshot = {
@@ -35,7 +38,8 @@ export type GraphSnapshot = {
 export const graphToSnapshot = (graph: KnitGraph): GraphSnapshot => {
   const nodes = Object.values(graph.nodes).map((node) => ({
     id: node.id,
-    lineNumber: node.line_number,
+    blockId: node.blockId,
+    iterations: [...node.iterations],
     rowNumber: node.row_number,
     colNumber: node.col_number,
     type: node.type,
@@ -44,6 +48,7 @@ export const graphToSnapshot = (graph: KnitGraph): GraphSnapshot => {
     startOfRow: node.start_of_row,
     side: node.side,
     previousNodeId: node.previous_node?.id ?? null,
+    lean: node.lean ?? null,
   }));
 
   const edges = graph.edges.map((edge) => ({
@@ -69,9 +74,11 @@ export const snapshotToGraph = (snapshot: GraphSnapshot): KnitGraph => {
     } as YarnSpec;
 
     const knitNode = new KnitNode(node.type, yarn, node.startOfRow, node.side, node.id);
-    knitNode.line_number = node.lineNumber;
+    knitNode.blockId = node.blockId;
+    knitNode.iterations = [...node.iterations];
     knitNode.row_number = node.rowNumber;
     knitNode.col_number = node.colNumber;
+    knitNode.lean = node.lean ?? null;
 
     graph.nodes[knitNode.id] = knitNode;
     previousByNodeId.set(node.id, node.previousNodeId);

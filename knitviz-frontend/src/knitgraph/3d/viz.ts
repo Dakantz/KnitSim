@@ -9,6 +9,12 @@ import GUI from "three/examples/jsm/libs/lil-gui.module.min.js";
 import type { GraphConfig } from "../sim/graph.types";
 import { KnitGraph3D } from "./graph";
 import type { KnitNode3D } from "./node";
+const CLICK_DRAG_TOLERANCE_PX = 4;
+const HIGHLIGHT_COLOR = new THREE.Color(0xd946ef);
+const HOVER_COLOR = new THREE.Color(0x0ea5e9);
+const SCREENSHOT_SIZE = { width: 1400, height: 900 };
+const SCREENSHOT_BACKGROUND = 0xf8fafc;
+
 // 3D circle packing based upon https://observablehq.com/@analyzer2004/3d-circle-packing
 // expanded with Topic links and fixed height of nodes (TODO)
 export enum PatternViz3DEvents {
@@ -56,6 +62,8 @@ export class PatternViz3D {
 
   gui = null;
   highlighted_node: KnitNode3D = null;
+  highlighted_ids: number[] = [];
+  hovered_ids: number[] = [];
   changed_highlighted_node = false;
   show_normals = false;
   show_edges = false;
@@ -71,6 +79,11 @@ export class PatternViz3D {
   activeDrawColor = "#000000";
   isPainting = false;
   hovered_node: KnitNode3D | null = null;
+  /** Returns true while another scene interaction (e.g. a transform gizmo) owns the pointer. */
+  clickGuard: (() => boolean) | null = null;
+  private pressPosition: { x: number; y: number } | null = null;
+  private computePromise: Promise<void> | null = null;
+  private useGui = false;
 
   private pointerMoveHandler = (event: MouseEvent) => this.onPointerMove(event);
   private clickHandler = (event: MouseEvent) => this.updateClickedNode(event);
@@ -80,15 +93,21 @@ export class PatternViz3D {
   constructor(
     public query_renderer: string,
     graph: KnitGraph,
-    options: { deferCompute?: boolean; stage: VizRendererStage },
+    options: { deferCompute?: boolean; stage: VizRendererStage; gui?: boolean },
   ) {
     this.graph = new KnitGraph3D(graph);
     this.show_forces = !this.graph.round;
     this.deferCompute = options.deferCompute ?? false;
     this.sharedStage = options.stage;
+    this.useGui = options.gui ?? false;
     this.init();
   }
+  /** Resolves once the knit geometry has been computed (or immediately if computation has not started). */
+  get ready(): Promise<void> {
+    return this.computePromise ?? Promise.resolve();
+  }
   async stepSim(time: number) {
+    await this.ready;
     const accumulated_movement = await this.graph.step(time);
     for (const node_id in this.graph.nodes) {
       const node = this.graph.nodes[node_id];
@@ -435,11 +454,18 @@ export class PatternViz3D {
   }
 
   private applyDisplayRotation() {
-    this.contentRoot.rotation.x = this.graph.round ? 0 : Math.PI;
+    // Keep row 0 (cast-on) at the top to match the top-to-bottom row order of all editors:
+    // flat layout already grows downward (-Y), while round layout grows upward (+Y) and flips via rotation.x = PI.
+    this.contentRoot.rotation.x = this.graph.round ? Math.PI : 0;
     this.contentRoot.updateMatrixWorld(true);
   }
 
-  async computeKnits() {
+  computeKnits(): Promise<void> {
+    this.computePromise ??= this.buildKnits();
+    return this.computePromise;
+  }
+
+  private async buildKnits() {
     this.initGraph();
     this.initPool();
     await this.graph.computeHeuristics();
@@ -580,12 +606,15 @@ export class PatternViz3D {
     this.three_div.addEventListener("mousedown", this.mouseDownHandler);
     this.three_div.addEventListener("mouseup", this.mouseUpHandler);
 
-    this.gui = new GUI();
-    this.gui.add(this, "show_normals", this.show_normals).onChange(() => this.render());
-    this.gui.add(this, "show_edges", this.show_edges).onChange(() => this.render());
-    this.gui.add(this, "show_nodes", this.show_nodes).onChange(() => this.render());
-    this.gui.add(this, "show_forces", this.show_forces).onChange(() => this.render());
-    this.gui.add(this, "show_labels").onChange(() => this.render());
+    // Studio header owns the visual toggles; lil-gui is opt-in for standalone debugging only.
+    if (this.useGui) {
+      this.gui = new GUI();
+      this.gui.add(this, "show_normals", this.show_normals).onChange(() => this.render());
+      this.gui.add(this, "show_edges", this.show_edges).onChange(() => this.render());
+      this.gui.add(this, "show_nodes", this.show_nodes).onChange(() => this.render());
+      this.gui.add(this, "show_forces", this.show_forces).onChange(() => this.render());
+      this.gui.add(this, "show_labels").onChange(() => this.render());
+    }
 
     this.initPool();
     if (!this.deferCompute) {
@@ -600,7 +629,7 @@ export class PatternViz3D {
       return;
     }
 
-    if (this.inst_nodemesh) this.inst_nodemesh.visible = this.show_nodes;
+    if (this.inst_nodemesh) this.inst_nodemesh.visible = this.show_nodes || this.hasMarkedNodes();
     for (const node_id in this.graph.nodes) {
       const node = this.graph.nodes[node_id];
       node.preRender(this);
@@ -675,31 +704,63 @@ export class PatternViz3D {
     }
     if (node?.id != this.highlighted_node?.id) {
       this.changed_highlighted_node = true;
-
-      for (const listener of this.eventListeners.mouseout) {
-        listener(node);
-      }
     }
     if (this.highlighted_node) {
-      // un-highlight previous node, this.hightlighted_node is the previous selected node, when an new node (parameter: node) is selected
-      // this.highlighted_node.node_sphere_mesh.material = this.pool.sphere_material[this.highlighted_node.side];
-      var previousColor = this.pool.sphere_material[this.highlighted_node.side].color;
-      var previousSelectedNodeId = this.highlighted_node.id;
-      this.inst_nodemesh.setColorAt(previousSelectedNodeId, previousColor);
-      this.inst_nodemesh.instanceColor.needsUpdate = true;
-      // this.highlighted_node.node_sphere_mesh.visible = this.show_nodes;
-      this.inst_nodemesh.visible = this.show_nodes;
+      const previous = this.highlighted_node;
       this.highlighted_node = null;
+      this.inst_nodemesh.setColorAt(previous.id, this.colorOf(previous));
+      this.inst_nodemesh.instanceColor.needsUpdate = true;
     }
     if (node) {
       this.highlighted_node = node;
-      // node.node_sphere_mesh.material = new THREE.MeshBasicMaterial({ color: 0xff00ff });
-      this.inst_nodemesh.setColorAt(node.id, new THREE.Color(0xff00ff));
-      this.inst_nodemesh.instanceColor.needsUpdate = true; // dirty bit
-      this.inst_nodemesh.visible = true;
-      // node.node_sphere_mesh.visible = true;
+      this.inst_nodemesh.setColorAt(node.id, this.colorOf(node));
+      this.inst_nodemesh.instanceColor.needsUpdate = true;
     }
+    this.inst_nodemesh.visible = this.show_nodes || this.hasMarkedNodes();
+    this.render();
+  }
 
+  private hasMarkedNodes() {
+    return this.highlighted_ids.length > 0 || this.hovered_ids.length > 0 || this.highlighted_node !== null;
+  }
+
+  private colorOf(node: KnitNode3D) {
+    if (this.highlighted_ids.includes(node.id)) return HIGHLIGHT_COLOR;
+    if (this.highlighted_node?.id === node.id || this.hovered_ids.includes(node.id)) return HOVER_COLOR;
+    return this.pool.sphere_material[node.side].color;
+  }
+
+  private recolorNodes(ids: number[]) {
+    for (const id of ids) {
+      const node = this.graph.nodes[id];
+      if (node) this.inst_nodemesh.setColorAt(id, this.colorOf(node));
+    }
+  }
+
+  highlightNodes(ids: number[]) {
+    if (!this.inst_nodemesh) {
+      return;
+    }
+    const previous = this.highlighted_ids;
+    this.highlighted_ids = ids;
+    this.recolorNodes(previous);
+    this.recolorNodes(ids);
+    this.inst_nodemesh.instanceColor.needsUpdate = true;
+    this.inst_nodemesh.visible = this.show_nodes || this.hasMarkedNodes();
+    this.render();
+  }
+
+  hoverNodes(ids: number[]) {
+    if (!this.inst_nodemesh) {
+      return;
+    }
+    const previous = this.hovered_ids;
+    this.hovered_ids = ids;
+    this.recolorNodes(previous);
+    this.recolorNodes(ids);
+    this.inst_nodemesh.instanceColor.needsUpdate = true;
+    this.inst_nodemesh.visible = this.show_nodes || this.hasMarkedNodes();
+    this.render();
   }
 
   pointer = new THREE.Vector2();
@@ -713,7 +774,7 @@ export class PatternViz3D {
     this.pointer.y = -((event.clientY - bounds.y) / bounds.height) * 2 + 1;
 
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const intersects = this.raycaster.intersectObjects(this.scene.children);
+    const intersects = this.raycaster.intersectObjects([this.contentRoot], true);
     if (intersects.length === 0) {
       return null;
     }
@@ -778,6 +839,7 @@ export class PatternViz3D {
   }
 
   onMouseDown(event: MouseEvent) {
+    this.pressPosition = { x: event.clientX, y: event.clientY };
     if (!this.isDrawingMode) {
       return;
     }
@@ -803,7 +865,15 @@ export class PatternViz3D {
     this.activeDrawColor = hexColor;
   }
   
+  private wasDragged(event: MouseEvent) {
+    const press = this.pressPosition;
+    return press !== null && Math.hypot(event.clientX - press.x, event.clientY - press.y) > CLICK_DRAG_TOLERANCE_PX;
+  }
+
   updateClickedNode(event: MouseEvent) {
+    if (this.wasDragged(event) || this.clickGuard?.()) {
+      return;
+    }
     const clickedNode = this.pickNode(event);
     this.highlightNode(clickedNode);
 
@@ -842,6 +912,124 @@ export class PatternViz3D {
         throw new Error(`Event ${event} not supported`);
     }
   }
+  /** Renders the knit piece alone (no floor, fog, bust, gizmos or debug helpers) and returns a PNG data URL. */
+  captureScreenshot(): string | null {
+    if (!this.renderer || !this.scene || !this.camera) return null;
+    const renderer = this.renderer;
+    const scene = this.scene;
+    const camera = this.camera;
+
+    const prevBackground = scene.background;
+    const prevFog = scene.fog;
+    const prevPixelRatio = renderer.getPixelRatio();
+    const prevPosition = camera.position.clone();
+    const prevQuaternion = camera.quaternion.clone();
+    const prevAspect = camera.aspect;
+    const prevFov = camera.fov;
+
+    const hidden: { object: THREE.Object3D; visible: boolean }[] = [];
+    const hide = (object: THREE.Object3D | null | undefined) => {
+      if (!object) return;
+      hidden.push({ object, visible: object.visible });
+      object.visible = false;
+    };
+    // Hide every top-level scene object that is neither a light nor an ancestor of the knit content
+    // (floor grid, human bust, transform gizmos, ...).
+    for (const child of scene.children) {
+      let containsKnit = false;
+      this.contentRoot.traverseAncestors((ancestor) => {
+        if (ancestor === child) containsKnit = true;
+      });
+      if (child === this.contentRoot || containsKnit || child instanceof THREE.Light) continue;
+      hide(child);
+    }
+    for (const node of Object.values(this.graph.nodes)) {
+      hide(node.force_helper);
+      hide(node.normal_helper);
+      for (const helper of node.outgoing_helpers) hide(helper);
+    }
+    hide(this.inst_nodemesh);
+    const labels = this.three_div ? d3.select(this.three_div).selectAll<HTMLElement, unknown>(".overlay-text") : null;
+    labels?.style("display", "none");
+
+    try {
+      const box = this.yarnBounds();
+      renderer.setPixelRatio(1);
+      renderer.setSize(SCREENSHOT_SIZE.width, SCREENSHOT_SIZE.height, false);
+      scene.background = new THREE.Color(SCREENSHOT_BACKGROUND);
+      scene.fog = null;
+      camera.aspect = SCREENSHOT_SIZE.width / SCREENSHOT_SIZE.height;
+      camera.fov = 45;
+
+      if (!box.isEmpty()) {
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        const target = this.controls?.target ?? center;
+        const direction = prevPosition.clone().sub(target);
+        if (direction.lengthSq() < 1e-4) direction.set(0, 0, -1);
+        direction.normalize();
+
+        const vFov = THREE.MathUtils.degToRad(camera.fov);
+        const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+        const radius = Math.max(size.length() * 0.5, 1);
+        const fitHeight = (Math.max(size.y, 1) * 0.5) / Math.tan(vFov / 2);
+        const fitWidth = (Math.max(size.x, 1) * 0.5) / Math.tan(hFov / 2);
+        const distance = Math.max(fitHeight, fitWidth, radius * 1.15) * 1.18 + size.z * 0.5;
+
+        camera.position.copy(center).addScaledVector(direction, distance);
+        camera.lookAt(center);
+      }
+
+      camera.updateProjectionMatrix();
+      renderer.render(scene, camera);
+      return renderer.domElement.toDataURL("image/png");
+    } finally {
+      scene.background = prevBackground;
+      scene.fog = prevFog;
+      for (const entry of hidden) entry.object.visible = entry.visible;
+      labels?.style("display", null);
+      camera.position.copy(prevPosition);
+      camera.quaternion.copy(prevQuaternion);
+      camera.aspect = prevAspect;
+      camera.fov = prevFov;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(prevPixelRatio);
+      this.sharedStage.resize();
+      this.render();
+    }
+  }
+
+  /** Screen-space (client px) bounding rect of the given stitches, in world space so content transforms are honoured. */
+  projectNodesRect(nodeIds: number[]): DOMRect | null {
+    if (!this.camera || !this.renderer?.domElement || nodeIds.length === 0) return null;
+    const canvasRect = this.renderer.domElement.getBoundingClientRect();
+    if (canvasRect.width === 0 || canvasRect.height === 0) return null;
+    this.camera.updateMatrixWorld();
+    this.contentRoot.updateMatrixWorld(true);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const vec = new THREE.Vector3();
+    for (const id of nodeIds) {
+      const node = this.graph.nodes[id];
+      if (!node) continue;
+      vec.copy(node.position);
+      this.contentRoot.localToWorld(vec).project(this.camera);
+      if (vec.z < -1 || vec.z > 1) continue;
+      const x = canvasRect.left + (vec.x * 0.5 + 0.5) * canvasRect.width;
+      const y = canvasRect.top + (-vec.y * 0.5 + 0.5) * canvasRect.height;
+      if (x < canvasRect.left || x > canvasRect.right || y < canvasRect.top || y > canvasRect.bottom) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+    if (!Number.isFinite(minX)) return null;
+    const pad = 4;
+    return new DOMRect(minX - pad, minY - pad, maxX - minX + pad * 2, maxY - minY + pad * 2);
+  }
+
   resize() {
     if (!this.three_div || !this.renderer || !this.camera) {
       return;
@@ -867,9 +1055,9 @@ export class PatternViz3D {
       this.three_div = null;
     }
     this.hovered_node = null;
-    if (this.scene) {
-      this.scene.remove(this.contentRoot);
-    }
+    this.clickGuard = null;
+    // contentRoot may be re-parented under a transform group, so detach from whatever owns it.
+    this.contentRoot.removeFromParent();
     if (this.gui) {
       this.gui.destroy();
       this.gui = null;

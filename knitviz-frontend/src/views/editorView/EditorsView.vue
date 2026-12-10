@@ -1,701 +1,539 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
-import type { EditorView } from "@codemirror/view";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { RouterLink } from "vue-router";
+import { useEventListener, useMediaQuery, useStorage } from "@vueuse/core";
+import { Axis3d, Focus, Globe, Grid2x2, Printer, Redo2, RotateCcw, SlidersHorizontal, Undo2, UserRound, Wrench, X } from "@lucide/vue";
 import { PatternViz3D, PatternViz3DEvents } from "@/knitgraph/3d/viz";
-import { KnitGraphOverlayManager } from "@/knitgraph/3d/overlay";
-import type { KnitNode3D } from "@/knitgraph/3d/node";
-import Code from "@/components/editor/CodeEditor.vue";
+import CodeEditor from "@/components/editor/CodeEditor.vue";
+import ExportGuideModal from "@/components/editor/ExportGuideModal.vue";
 import GridEditor from "@/components/editor/GridEditor.vue";
-import NodeEditor from "@/components/editor/NodeEditor.vue";
+import LinkLinesOverlay, { type LinkQuery } from "@/components/editor/LinkLinesOverlay.vue";
+import PatternEditor from "@/components/editor/PatternEditor.vue";
 import VisualEditor from "@/components/editor/VisualEditor.vue";
 import VizRenderer from "@/components/editor/VizRenderer.vue";
-import Btn from "@/components/ui/Btn.vue";
+import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { UI_CONFIG } from "@/constants/ui";
-import { STATUS_LABELS, BUTTON_LABELS } from "@/constants/labels";
-import { EditorType, useGlobalEditorStore } from "@/stores/globalEditorStore";
-import type { NodeDraftsById, VizStatus } from "@/components/editor/editor.types";
+import { samples } from "@/blocks/samples";
+import { eachBlock } from "@/blocks/workspaceJson";
+import { rowCounts } from "@/knitting/rowCounts";
+import { useI18n } from "@/i18n";
+import { useGlobalEditorStore, type LinkViewId } from "@/stores/globalEditorStore";
+import type { VizStatus } from "@/components/editor/editor.types";
 
 const store = useGlobalEditorStore();
-const editorType = EditorType;
+const { locale, t, toggleLocale } = useI18n();
+const sampleNames = Object.keys(samples);
+const pendingSample = ref<string | null>(null);
+const sampleDialogOpen = ref(false);
+const stacked = useMediaQuery("(max-width: 899px)");
+const editorTab = ref("pattern");
+const showLinks = useStorage("knitsim.showLinks", true);
+const visualSettings = useStorage("knitsim.visualSettings.v1", {
+  showNodes: true,
+  showForces: true,
+  showEdges: false,
+  showNormals: false,
+});
+const showBust = useStorage("knitsim.showBust", false);
+const showGizmos = useStorage("knitsim.showGizmos", true);
+const exportOpen = ref(false);
+const workspaceHost = ref<HTMLDivElement | null>(null);
+const linkOverlayRef = ref<{ refresh: () => void } | null>(null);
+const patternEditorRef = ref<{ getBlockRect: (blockId: string) => DOMRect | null; revealSelection: () => void } | null>(null);
+const codeEditorRef = ref<{ getBlockRect: (blockId: string) => DOMRect | null; revealSelection: () => void } | null>(null);
+const gridEditorRef = ref<{ getNodesRect: (nodeIds: number[]) => DOMRect | null; getSvgMarkup: () => string | null; revealSelection: () => void } | null>(null);
 
-const codeEditorRef = ref<{ getEditorView: () => EditorView | null; generate: () => void; } | null>(null);
-const gridEditorRef = ref<{ generate: () => void; } | null>(null);
-const visualEditorRef = ref<{ generate: () => void; getBlockElement: (lineNumber: number) => Element | null; } | null>(null);
+const visualEditorRef = ref<{ undo: (redo: boolean) => void; getBlockRect: (blockId: string) => DOMRect | null; revealSelection: () => void } | null>(null);
 
+watch(editorTab, async (tab) => {
+  await nextTick();
+  if (tab === "pattern") patternEditorRef.value?.revealSelection();
+  else if (tab === "blocks") visualEditorRef.value?.revealSelection();
+  else if (tab === "code") codeEditorRef.value?.revealSelection();
+  else if (tab === "chart") gridEditorRef.value?.revealSelection();
+  refreshLinks();
+});
+
+const visibleViews = computed<LinkViewId[]>(() => {
+  const views: LinkViewId[] = [editorTab.value as LinkViewId];
+  if (preview.isReady) views.push("preview");
+  return views;
+});
+
+const resolveLinkAnchor = (view: LinkViewId, query: LinkQuery): DOMRect | null => {
+  if (view === "blocks") return query.blockId ? visualEditorRef.value?.getBlockRect(query.blockId) ?? null : null;
+  if (view === "pattern") return query.blockId ? patternEditorRef.value?.getBlockRect(query.blockId) ?? null : null;
+  if (view === "code") return query.blockId ? codeEditorRef.value?.getBlockRect(query.blockId) ?? null : null;
+  if (view === "chart") return gridEditorRef.value?.getNodesRect(query.stitchIds) ?? null;
+  if (view === "preview") return viz()?.projectNodesRect(query.stitchIds) ?? null;
+  return null;
+};
+
+const refreshLinks = () => linkOverlayRef.value?.refresh();
+
+const isEditableElement = (target: EventTarget | null) =>
+  target instanceof HTMLElement &&
+  (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+
+useEventListener(window, "keydown", (event: KeyboardEvent) => {
+  if (event.key === "Escape" && !isEditableElement(event.target)) {
+    store.clearSelection();
+    return;
+  }
+  if (editorTab.value !== "pattern" || isEditableElement(event.target)) return;
+  const mod = event.ctrlKey || event.metaKey;
+  if (!mod || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (key === "z") {
+    event.preventDefault();
+    visualEditorRef.value?.undo(event.shiftKey);
+  } else if (key === "y" && !event.shiftKey) {
+    event.preventDefault();
+    visualEditorRef.value?.undo(true);
+  }
+});
+
+const showBlock = async (id: string) => {
+  store.ui.selectedBlockId = null;
+  editorTab.value = "blocks";
+  await nextTick();
+  store.ui.selectedBlockId = id;
+};
 const vizRendererRef = ref<{
   startRun: (snapshot: typeof store.state.graph) => void;
   cancelRun: () => void;
-  toggleRun: (snapshot: typeof store.state.graph) => void;
   toggleSimulation: (timeStep: number) => void;
-  setGizmosVisible: (visible: boolean) => void;
-  getStatus: () => VizStatus;
+  resetView: () => void;
   getViz: () => PatternViz3D | null;
 } | null>(null);
-
-const activeTab = ref<EditorType>(EditorType.VISUAL);
-const previewTarget = ref<"knit" | "human">("knit");
-const isHumanTarget = computed(() => previewTarget.value === "human");
-const overlayManager = shallowRef<KnitGraphOverlayManager | null>(null);
-const patternViz = shallowRef<PatternViz3D | null>(null);
-const selectedNodeId = ref<number | null>(null);
-const nodeDrafts = ref<NodeDraftsById>({});
-const showSourceLinks = ref(true);
-const lastSourceEditorTab = ref<EditorType>(EditorType.VISUAL);
 
 const preview = reactive<VizStatus>({
   isLoading: false,
   isReady: false,
   isRunning: false,
-  isCancelling: false,
   step: 0,
   accDelta: 0,
 });
-const previewNeedsGenerate = ref(false);
-const previewNeedsGenerateFrom = ref<EditorType | null>(null);
-const previewNeedsGenerateLabel = computed(() => {
-  if (previewNeedsGenerateFrom.value === EditorType.CODE) return "Code";
-  if (previewNeedsGenerateFrom.value === EditorType.GRID) return "Grid";
-  return "Visual";
-});
 
-const simulationTimeStep = ref(50);
+const simulationTimeStep = ref(100);
 const toastMessage = ref("");
 const toastVisible = ref(false);
-const toastTimerId = ref<number | null>(null);
-
-const isDrawingMode = ref(false);
-const showGizmos = ref(true);
-const drawingColor = ref("#000000");
-const hasPendingDrafts = computed(() => Object.keys(nodeDrafts.value).length > 0);
+let toastTimerId: number | undefined;
 
 const isRunActive = computed(() => preview.isLoading || preview.isReady);
-const runLabel = computed(() => (isRunActive.value ? BUTTON_LABELS.HIDE_PREVIEW ?? 'Hide Preview' : BUTTON_LABELS.SHOW_PREVIEW ?? 'Show Preview'));
-const generateLabel = computed(() => {
-  if (activeTab.value === EditorType.NODE) {
-    return BUTTON_LABELS.APPLY_NODE_CHANGES;
-  }
-
-  if (activeTab.value === EditorType.CODE) {
-    return BUTTON_LABELS.GENERATE_FROM_CODE;
-  }
-
-  if (activeTab.value === EditorType.GRID) {
-    return BUTTON_LABELS.GENERATE_FROM_GRID;
-  }
-
-  return BUTTON_LABELS.GENERATE_FROM_VISUAL;
-});
-
-const selectedNode = computed(() => {
-  if (selectedNodeId.value === null) {
-    return null;
-  }
-
-  return store.state.graph.nodes.find((node) => node.id === selectedNodeId.value) ?? null;
-});
-
+const runLabel = computed(() => (isRunActive.value ? t("preview.hidePreview") : t("preview.showPreview")));
+const simulationDisabled = computed(() => !preview.isReady);
 const simulationLabel = computed(() => {
-  if (!preview.isReady) {
-    return STATUS_LABELS.UNAVAILABLE;
-  }
-
-  return preview.isRunning ? STATUS_LABELS.STOP : STATUS_LABELS.START;
+  if (!preview.isReady) return t("preview.unavailable");
+  return preview.isRunning ? t("preview.stop") : t("preview.start");
+});
+const previewStatusLabel = computed(() => {
+  if (preview.isLoading) return t("preview.preparing");
+  if (preview.isReady) return t("preview.ready");
+  return t("preview.idle");
 });
 
-const simulationDisabled = computed(() => {
-  return !preview.isReady || preview.isCancelling;
+const blockTypes = computed(() => {
+  const types = new Map<string, string>();
+  eachBlock(store.state.workspace, (block) => block.id && types.set(block.id, block.type.replace(/^knit_/, "")));
+  return types;
 });
 
-const generateDisabled = computed(() => {
-  return preview.isRunning;
+const hoveredStitch = computed(() => {
+  const nodeId = store.ui.hoveredNodeId;
+  const node = nodeId === null ? undefined : store.state.graph.nodes.find((candidate) => candidate.id === nodeId);
+  const position = nodeId === null ? undefined : store.index.positionOf(nodeId);
+  if (!node || !position) return null;
+  return {
+    block: (node.blockId && blockTypes.value.get(node.blockId)) ?? "code",
+    place: `${position.row === 0 ? t("pattern.castOn") : `R${position.row}`} · S${position.stitch + 1}`,
+    passes: node.iterations.map((pass) => pass + 1).join("/"),
+  };
 });
 
-const snapshotNodesForEditor = computed(() => {
-  const draftedById = nodeDrafts.value;
+const counts = computed(() => rowCounts(store.state.graph));
+const stitchesOnNeedle = computed(
+  () => counts.value[counts.value.length - 1]?.count ?? store.state.graph.nodes.filter((node) => node.rowNumber === 0).length,
+);
+const firstMismatch = computed(() => counts.value.find((row) => row.count !== row.expected));
 
-  return store.state.graph.nodes.map((node) => draftedById[node.id] ?? node);
-});
+const viz = () => vizRendererRef.value?.getViz() ?? null;
 
-const selectNodeFromEditor = (nodeId: number) => {
-  selectedNodeId.value = nodeId;
-  activeTab.value = EditorType.NODE;
+const startRun = () => {
+  if (store.state.graph.nodes.length > 0) vizRendererRef.value?.startRun(store.state.graph);
+};
 
-  const vizInstance = vizRendererRef.value?.getViz();
-  if (!vizInstance) {
-    return;
-  }
+const togglePreview = () => (isRunActive.value ? vizRendererRef.value?.cancelRun() : startRun());
 
-  const vizNode = vizInstance.graph.nodes[nodeId];
-  if (!vizNode) {
-    return;
-  }
+const toggleSimulation = () => {
+  if (!simulationDisabled.value) vizRendererRef.value?.toggleSimulation(simulationTimeStep.value);
+};
 
-  vizInstance.highlightNode(vizNode);
+const onSamplePicked = (name: unknown) => {
+  if (typeof name !== "string") return;
+  if (store.matchingSample !== null) return store.loadSample(name);
+  pendingSample.value = name;
+  sampleDialogOpen.value = true;
+};
+
+const confirmSample = () => {
+  if (pendingSample.value) store.loadSample(pendingSample.value);
+  pendingSample.value = null;
+};
+
+const applyVisualSettings = (vizInstance: PatternViz3D | null) => {
+  if (!vizInstance) return;
+  vizInstance.show_nodes = visualSettings.value.showNodes;
+  vizInstance.show_forces = visualSettings.value.showForces;
+  vizInstance.show_edges = visualSettings.value.showEdges;
+  vizInstance.show_normals = visualSettings.value.showNormals;
   vizInstance.render();
 };
 
-
-const resetViz = (clearSelection = true) => {
-  if (clearSelection) {
-    selectedNodeId.value = null;
-  }
-
-  if (overlayManager.value) {
-    overlayManager.value.dispose();
-    overlayManager.value = null;
-  }
-
-  patternViz.value = null;
-
-  applyVizStatus({
-    isLoading: false,
-    isReady: false,
-    isRunning: false,
-    isCancelling: false,
-    step: 0,
-    accDelta: 0,
-  });
-};
-
-const applyVizStatus = (status: VizStatus) => {
-  Object.assign(preview, status);
-};
-
-const attachOverlayManager = (vizInstance: PatternViz3D | null) => {
-  if (
-    !vizInstance ||
-    !showSourceLinks.value ||
-    (activeTab.value !== EditorType.CODE && activeTab.value !== EditorType.GRID && activeTab.value !== EditorType.VISUAL)
-  ) {
-    if (overlayManager.value) {
-      overlayManager.value.dispose();
-      overlayManager.value = null;
-    }
-    return;
-  }
-
-  const editorView = activeTab.value === EditorType.CODE ? codeEditorRef.value?.getEditorView() ?? null : null;
-  if (activeTab.value === EditorType.CODE && !editorView) {
-    return;
-  }
-
-  const sourceElement =
-    activeTab.value === EditorType.GRID
-      ? (node: KnitNode3D) => {
-          const row = Math.max(0, node.row_number - 1);
-          return document.querySelector(
-            `.grid-editor .grid-canvas g[data-row="${row}"][data-col="${node.col_number}"]`,
-          );
-        }
-      : activeTab.value === EditorType.VISUAL
-        ? (node: KnitNode3D) => visualEditorRef.value?.getBlockElement(node.line_number) ?? null
-        : undefined;
-
-  if (overlayManager.value) {
-    overlayManager.value.dispose();
-  }
-  overlayManager.value = new KnitGraphOverlayManager(vizInstance, editorView, sourceElement);
-
-  if (patternViz.value === vizInstance) {
-    return;
-  }
-
-  patternViz.value = vizInstance;
-  vizInstance.on(PatternViz3DEvents.mouseover, (event) => {
-    if (!event) {
-      return;
-    }
-
-    overlayManager.value?.addOverlay(event);
-  });
-  vizInstance.on(PatternViz3DEvents.mouseout, (event) => {
-    if (!event) {
-      return;
-    }
-
-    overlayManager.value?.removeOverlay(event);
-  });
-  vizInstance.on(PatternViz3DEvents.render, () => {
-    overlayManager.value?.update();
-  });
-};
-
-const attachVizSelection = (vizInstance: PatternViz3D | null) => {
-  if (!vizInstance) {
-    return;
-  }
-
-  vizInstance.on(PatternViz3DEvents.click, (node: KnitNode3D | null) => {
-    const selectedId = node?.id ?? null;
-    selectedNodeId.value = selectedId;
-    if (selectedId !== null && !showSourceLinks.value) {
-      activeTab.value = EditorType.NODE;
-    }
-  });
-
-  vizInstance.on(PatternViz3DEvents.paint, (node: KnitNode3D | null) => {
-    if (!node) {
-      return;
-    }
-
-    const sourceNode = store.state.graph.nodes.find((graphNode) => graphNode.id === node.id);
-    if (!sourceNode) {
-      return;
-    }
-
-    const currentDraft = nodeDrafts.value[node.id] ?? sourceNode;
-    const nextDraft = {
-      ...currentDraft,
-      color: node.yarnSpec.color,
-    };
-
-    nodeDrafts.value = {
-      ...nodeDrafts.value,
-      [node.id]: nextDraft,
-    };
-  });
-};
-
-const startRun = () => {
-  if (store.state.graph.nodes.length === 0) {
-    return;
-  }
-
-  resetViz(false);
-  vizRendererRef.value?.startRun(store.state.graph);
-};
-
-const cancelRun = () => {
-  if (!isRunActive.value) {
-    return;
-  }
-
-  vizRendererRef.value?.cancelRun();
-  resetViz();
-};
-
-const renderGraph = () => {
-  if (isRunActive.value) {
-    cancelRun();
-    return;
-  }
-
-  startRun();
-};
-
-const maybeStartSimulation = () => {
-  if (simulationDisabled.value) {
-    return;
-  }
-
-  vizRendererRef.value?.toggleSimulation(simulationTimeStep.value);
-};
-
-const triggerAutoPreview = () => {
-  previewNeedsGenerate.value = false;
-  previewNeedsGenerateFrom.value = null;
-  nextTick(() => {
-    startRun();
-  });
-};
-
-const generateFromActiveEditor = () => {
-  switch (activeTab.value) {
-    case EditorType.NODE:
-      applyAllNodeChanges();
-      return;
-    case EditorType.CODE:
-      codeEditorRef.value?.generate();
-      return;
-    case EditorType.GRID:
-      gridEditorRef.value?.generate();
-      return;
-    default:
-      visualEditorRef.value?.generate();
-  }
-};
-
-const applyGeneratedGraph = <TPayload>(payload: TPayload, apply: (value: TPayload) => void) => {
-  nodeDrafts.value = {};
-  apply(payload);
-  triggerAutoPreview();
-};
-
-const markEditorPreviewNeedsGenerate = (source: EditorType) => {
-  previewNeedsGenerate.value = true;
-  previewNeedsGenerateFrom.value = source;
-};
-
-const onCodeGenerate = (payload: Parameters<typeof store.applyCodeGenerate>[0]) => {
-  applyGeneratedGraph(payload, (value) => store.applyCodeGenerate(value));
-};
-
-const onGridGenerate = (payload: Parameters<typeof store.applyGridGenerate>[0]) => {
-  applyGeneratedGraph(payload, (value) => store.applyGridGenerate(value));
-};
-
-const onVisualGenerate = (payload: Parameters<typeof store.applyVisualGenerate>[0]) => {
-  applyGeneratedGraph(payload, (value) => store.applyVisualGenerate(value));
-};
-
-const applyAllNodeChanges = () => {
-  const changedNodes = Object.values(nodeDrafts.value);
-
-  if (changedNodes.length === 0) {
-    return;
-  }
-
-  store.applyNodeSnapshots(changedNodes);
-  nodeDrafts.value = {};
-  triggerAutoPreview();
-};
-
-const onVizStatus = (status: VizStatus) => {
-  Object.assign(preview, status);
-};
-
 const onVizReady = (vizInstance: PatternViz3D) => {
-  attachVizSelection(vizInstance);
-  attachOverlayManager(vizInstance);
-  vizInstance.setDrawingMode(isDrawingMode.value);
-  vizInstance.setDrawingColor(drawingColor.value);
-};
-
-const clearToastTimer = () => {
-  if (toastTimerId.value !== null) {
-    window.clearTimeout(toastTimerId.value);
-    toastTimerId.value = null;
-  }
+  vizInstance.on(PatternViz3DEvents.mouseover, (node) => {
+    store.ui.hoveredNodeId = node?.id ?? null;
+    store.ui.hoverSource = node ? "preview" : null;
+  });
+  vizInstance.on(PatternViz3DEvents.mouseout, () => {
+    store.ui.hoveredNodeId = null;
+    if (store.ui.hoverSource === "preview") store.ui.hoverSource = null;
+  });
+  vizInstance.on(PatternViz3DEvents.click, (node) => {
+    if (!node) {
+      store.clearSelection();
+      return;
+    }
+    const pos = store.index.positionOf(node.id);
+    const place = pos ? `${pos.row === 0 ? t("pattern.castOn") : `R${pos.row}`} · S${pos.stitch + 1}` : `#${node.id}`;
+    const kept = store.select({
+      source: "preview",
+      blockId: store.index.blockOf(node.id),
+      stitchIds: [node.id],
+      label: `3D · ${place}`,
+      toggle: true,
+    });
+    if (!kept) vizInstance.highlightNode(null);
+  });
+  vizInstance.on(PatternViz3DEvents.render, refreshLinks);
+  applyVisualSettings(vizInstance);
+  vizInstance.highlightNodes(store.ui.selectedStitchIds);
+  vizInstance.hoverNodes(store.ui.hoveredStitchIds);
+  toastVisible.value = false;
+  refreshLinks();
 };
 
 const showToast = (message: string) => {
-  clearToastTimer();
+  window.clearTimeout(toastTimerId);
   toastMessage.value = message;
   toastVisible.value = true;
-  toastTimerId.value = window.setTimeout(() => {
-    toastVisible.value = false;
-    toastTimerId.value = null;
-  }, UI_CONFIG.TOAST_DURATION_MS);
+  toastTimerId = window.setTimeout(() => (toastVisible.value = false), UI_CONFIG.TOAST_DURATION_MS);
 };
 
-const onVizError = (message: string) => {
-  showToast(`An error occurred: ${message}`);
-};
+const onVizError = (message: string) => showToast(t("preview.errorPrefix", { message }));
 
-const syncOverlayForActiveTab = () => {
-  attachOverlayManager(vizRendererRef.value?.getViz() ?? null);
-};
-
+onMounted(startRun);
 onUnmounted(() => {
-  clearToastTimer();
-  cancelRun();
+  window.clearTimeout(toastTimerId);
+  vizRendererRef.value?.cancelRun();
 });
 
-watch(activeTab, () => {
-  if (activeTab.value !== EditorType.NODE) {
-    lastSourceEditorTab.value = activeTab.value;
-  }
-  syncOverlayForActiveTab();
+watch(() => store.state.revision, startRun);
+watch(() => store.ui.selectedStitchIds, (ids) => {
+  viz()?.highlightNodes(ids);
+  if (ids.length === 0 && store.ui.hoveredNodeId === null) viz()?.highlightNode(null);
 });
-
-watch(showSourceLinks, (enabled) => {
-  if (enabled && activeTab.value === EditorType.NODE) {
-    activeTab.value = lastSourceEditorTab.value;
-  }
-  syncOverlayForActiveTab();
-});
-
-watch(isDrawingMode, (enabled) => {
-  vizRendererRef.value?.getViz()?.setDrawingMode(enabled);
-});
-
-watch(drawingColor, (color) => {
-  vizRendererRef.value?.getViz()?.setDrawingColor(color);
-});
-
-watch(showGizmos, (visible) => {
-  vizRendererRef.value?.setGizmosVisible(visible);
-});
+watch(() => store.ui.hoveredStitchIds, (ids) => viz()?.hoverNodes(ids));
+watch(
+  () => store.ui.hoveredNodeId,
+  (nodeId) => viz()?.highlightNode(nodeId === null ? null : viz()?.graph.nodes[nodeId] ?? null),
+);
+watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
 </script>
 
 <template>
-  <main class="editor-view">
-    <section class="editors-panel">
-      <header class="panel-header">
-        <h3>Build the Model</h3>
-      </header>
-      <div class="tabs">
-        <button class="tab" :class="{ active: activeTab === editorType.VISUAL }" @click="activeTab = editorType.VISUAL">Visual</button>
-        <button class="tab" :class="{ active: activeTab === editorType.CODE }" @click="activeTab = editorType.CODE">Code</button>
-        <button class="tab" :class="{ active: activeTab === editorType.GRID }" @click="activeTab = editorType.GRID">Grid</button>
-        <button class="tab" :class="{ active: activeTab === editorType.NODE }" @click="activeTab = editorType.NODE">Node</button>
+  <div class="flex h-dvh min-h-0 w-full flex-1 flex-col overflow-hidden">
+    <header class="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b px-2.5 py-1.5 sm:flex-nowrap sm:gap-3 sm:px-3">
+      <RouterLink to="/" class="shrink-0 text-base font-semibold sm:text-lg">KnitSim</RouterLink>
+      <Select :model-value="store.matchingSample" @update:model-value="onSamplePicked">
+        <SelectTrigger class="h-8 w-36 min-w-0 flex-1 sm:h-9 sm:w-52 sm:flex-none">
+          <SelectValue :placeholder="t('header.samplePlaceholder')" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem v-for="name in sampleNames" :key="name" :value="name">{{ name }}</SelectItem>
+        </SelectContent>
+      </Select>
+      <div class="flex shrink-0 items-center gap-1">
+        <Button variant="outline" size="icon-sm" class="sm:size-9" :title="t('header.undo')" @click="visualEditorRef?.undo(false)"><Undo2 /></Button>
+        <Button variant="outline" size="icon-sm" class="sm:size-9" :title="t('header.redo')" @click="visualEditorRef?.undo(true)"><Redo2 /></Button>
       </div>
-
-      <div class="editor-content">
-        <Code ref="codeEditorRef" v-show="activeTab === editorType.CODE" @generate="onCodeGenerate" @needs-generate="markEditorPreviewNeedsGenerate(editorType.CODE)" />
-        <GridEditor
-          ref="gridEditorRef"
-          v-show="activeTab === editorType.GRID"
-          @generate="onGridGenerate"
-          @needs-generate="markEditorPreviewNeedsGenerate(editorType.GRID)"
-        />
-        <VisualEditor
-          ref="visualEditorRef"
-          v-show="activeTab === editorType.VISUAL"
-          :is-active="activeTab === editorType.VISUAL"
-          @generate="onVisualGenerate"
-          @needs-generate="markEditorPreviewNeedsGenerate(editorType.VISUAL)"
-        />
-        <NodeEditor
-          v-if="activeTab === editorType.NODE"
-          :selected-node="selectedNode"
-          :selected-node-id="selectedNodeId"
-          :snapshot-nodes="snapshotNodesForEditor"
-          :node-drafts="nodeDrafts"
-          @select-node="selectNodeFromEditor"
-          @update-node-drafts="nodeDrafts = $event"
-        />
+      <div class="ms-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <Button variant="outline" size="sm" class="gap-1.5 px-2 sm:px-3" :title="t('header.export')" @click="exportOpen = true">
+          <Printer class="size-4" />
+          <span class="hidden sm:inline">{{ t("header.export") }}</span>
+        </Button>
+        <Button variant="outline" size="sm" class="gap-1 px-2 text-xs uppercase" :title="t('header.language')" @click="toggleLocale">
+          <Globe class="size-3.5" />
+          <span>{{ locale }}</span>
+        </Button>
+        <Popover>
+          <PopoverTrigger as-child>
+            <Button variant="outline" size="sm" class="gap-1.5 px-2 sm:px-3" :title="t('header.visuals')">
+              <SlidersHorizontal class="size-4" />
+              <span class="hidden sm:inline">{{ t("header.visuals") }}</span>
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" class="w-56 p-3 text-xs">
+            <div class="flex flex-col gap-3">
+              <div class="flex flex-col gap-1.5">
+                <span class="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">{{ t("visuals.workspace") }}</span>
+                <label class="flex cursor-pointer items-center justify-between gap-2">
+                  <span>{{ t("visuals.linkLines") }}</span>
+                  <input v-model="showLinks" type="checkbox" />
+                </label>
+              </div>
+              <div class="flex flex-col gap-1.5 border-t pt-2.5">
+                <span class="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">{{ t("visuals.preview3d") }}</span>
+                <label class="flex cursor-pointer items-center justify-between gap-2">
+                  <span>{{ t("visuals.stitchNodes") }}</span>
+                  <input v-model="visualSettings.showNodes" type="checkbox" />
+                </label>
+                <label class="flex cursor-pointer items-center justify-between gap-2">
+                  <span>{{ t("visuals.forces") }}</span>
+                  <input v-model="visualSettings.showForces" type="checkbox" />
+                </label>
+                <label class="flex cursor-pointer items-center justify-between gap-2">
+                  <span>{{ t("visuals.edges") }}</span>
+                  <input v-model="visualSettings.showEdges" type="checkbox" />
+                </label>
+                <label class="flex cursor-pointer items-center justify-between gap-2">
+                  <span>{{ t("visuals.normals") }}</span>
+                  <input v-model="visualSettings.showNormals" type="checkbox" />
+                </label>
+              </div>
+            </div>
+          </PopoverContent>
+        </Popover>
       </div>
-    </section>
+    </header>
 
-    <section class="preview-panel">
-      <header class="panel-header">
-        <h3>Preview and Controls</h3>
-      </header>
-      <div class="knit-preview">
-        <label class="target-control">
-          Preview target
-          <select v-model="previewTarget">
-            <option value="knit">Knit pattern</option>
-            <option value="human">Androgynous Human</option>
-          </select>
-        </label>
-        <div class="preview-toolbar">
-          <Btn
-            btn_width="10.5rem"
-            btn_height="2.7rem"
-            :disabled="generateDisabled"
-            @click="generateFromActiveEditor"
-          >
-            {{ generateLabel }}
-          </Btn>
-          <Btn btn_width="8rem" btn_height="2.7rem" @click="renderGraph">{{ runLabel }}</Btn>
-          <Btn
-            btn_width="10rem"
-            btn_height="2.7rem"
-            :disabled="simulationDisabled"
-            @click="maybeStartSimulation"
-          >
-            {{ simulationLabel }}
-          </Btn>
+    <div ref="workspaceHost" class="relative flex min-h-0 flex-1">
+    <ResizablePanelGroup :direction="stacked ? 'vertical' : 'horizontal'" auto-save-id="knitsim.studio" class="min-h-0 flex-1" @layout="refreshLinks">
+      <ResizablePanel id="editors" :default-size="45" :min-size="20" class="flex min-h-0 flex-col gap-2 p-2">
+        <div v-if="store.state.error" role="alert" class="rounded-md border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs text-red-900">
+          {{ store.state.error.message }}
         </div>
-        <div class="stats-list">
-          <span>
-            <strong>Status:</strong>
-            {{
-              preview.isLoading
-                ? STATUS_LABELS.PREPARING
-                : preview.isReady
-                  ? STATUS_LABELS.READY
-                  : STATUS_LABELS.IDLE
-            }}
-          </span>
-          <span><strong>Nodes:</strong> {{ store.state.graph.nodes.length }}</span>
-          <span><strong>Step:</strong> {{ preview.step }}</span>
-          <span><strong>Delta:</strong> {{ preview.accDelta.toFixed(6) }}</span>
+        <div
+          v-if="store.state.codeOverride !== null && editorTab !== 'code'"
+          class="flex items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs text-amber-950"
+        >
+          <span>{{ t("preview.customCode") }}</span>
+          <Button size="xs" variant="outline" class="h-6 bg-background text-xs" @click="store.clearCustomCode()">
+            {{ t("preview.sync") }}
+          </Button>
         </div>
-        <div class="drawing-controls" v-if="preview.isReady">
-          <strong class="control-heading">Modes:</strong>
-          <label class="control-group">
-            <input type="checkbox" v-model="isDrawingMode" />
-            <span>Drawing</span>
-          </label>
-          <label class="control-group">
-            <input type="checkbox" v-model="showSourceLinks" />
-            <span>Source Link</span>
-          </label>
-          <label class="control-group">
-            <input type="checkbox" v-model="showGizmos" />
-            <span>Gizmos</span>
-          </label>
-          <div v-if="isDrawingMode" class="drawing-tools" aria-label="Drawing tools">
-            <label class="control-group">
-              <span>Color:</span>
-              <input type="color" v-model="drawingColor" />
-            </label>
-            <Btn
-              btn_width="9.5rem"
-              btn_height="2.2rem"
-              :disabled="!hasPendingDrafts"
-              @click="applyAllNodeChanges"
+        <Tabs v-model="editorTab" class="min-h-0 flex-1">
+          <div class="flex items-center justify-between gap-2">
+            <TabsList>
+              <TabsTrigger value="pattern">{{ t("tabs.pattern") }}</TabsTrigger>
+              <TabsTrigger value="blocks">{{ t("tabs.blocks") }}</TabsTrigger>
+              <TabsTrigger value="code" class="gap-1.5">
+                <span>{{ t("tabs.code") }}</span>
+                <span v-if="store.state.codeOverride !== null" class="size-1.5 rounded-full bg-amber-500" :title="t('preview.customCodeTitle')" />
+              </TabsTrigger>
+            </TabsList>
+            <Button
+              size="sm"
+              :variant="editorTab === 'chart' ? 'secondary' : 'outline'"
+              class="h-8 gap-1.5 px-2.5 text-xs"
+              :title="t('tabs.chart')"
+              @click="editorTab = editorTab === 'chart' ? 'pattern' : 'chart'"
             >
-              Apply Drawings
-            </Btn>
+              <Grid2x2 class="size-3.5" />
+              <span class="hidden sm:inline">{{ t("tabs.chart") }}</span>
+            </Button>
           </div>
-        </div>
-        <div class="toast toast-error" v-if="toastVisible" role="status" aria-live="polite">
-          {{ toastMessage }}
-        </div>
-        <VizRenderer
-          ref="vizRendererRef"
-          :show-human-target="isHumanTarget"
-          @status="onVizStatus"
-          @viz-ready="onVizReady"
-          @error="onVizError"
-        />
-      </div>
-    </section>
-  </main>
+          <TabsContent value="pattern" force-mount class="min-h-0 data-[state=inactive]:hidden">
+            <PatternEditor ref="patternEditorRef" @show-block="showBlock" />
+          </TabsContent>
+          <TabsContent value="blocks" force-mount class="min-h-0 data-[state=inactive]:hidden">
+            <VisualEditor ref="visualEditorRef" @viewport-change="refreshLinks" />
+          </TabsContent>
+          <TabsContent value="code" force-mount class="min-h-0 data-[state=inactive]:hidden">
+            <CodeEditor ref="codeEditorRef" @viewport-change="refreshLinks" />
+          </TabsContent>
+          <TabsContent value="chart" force-mount class="min-h-0 data-[state=inactive]:hidden">
+            <GridEditor ref="gridEditorRef" />
+          </TabsContent>
+        </Tabs>
+      </ResizablePanel>
+      <ResizableHandle with-handle />
+      <ResizablePanel id="views" :default-size="55" :min-size="20" class="flex min-h-0 flex-col gap-2 p-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <Button size="sm" :disabled="simulationDisabled" @click="toggleSimulation">{{ simulationLabel }}</Button>
+                <Button size="sm" variant="outline" @click="togglePreview">{{ runLabel }}</Button>
+                <div class="ms-auto flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    :variant="showBust ? 'secondary' : 'outline'"
+                    class="gap-1.5 text-xs"
+                    :aria-pressed="showBust"
+                    :title="t('preview.bustHint')"
+                    @click="showBust = !showBust"
+                  >
+                    <UserRound class="size-3.5" />
+                    <span>{{ t("preview.bust") }}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    :variant="showGizmos ? 'secondary' : 'outline'"
+                    class="gap-1.5 text-xs"
+                    :aria-pressed="showGizmos"
+                    :title="t('preview.gizmosHint')"
+                    @click="showGizmos = !showGizmos"
+                  >
+                    <Axis3d class="size-3.5" />
+                    <span>{{ t("preview.gizmos") }}</span>
+                  </Button>
+                  <Button
+                    size="icon-sm"
+                    variant="outline"
+                    :disabled="!preview.isReady"
+                    :aria-label="t('preview.resetView')"
+                    :title="t('preview.resetView')"
+                    @click="vizRendererRef?.resetView()"
+                  >
+                    <Focus class="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs text-muted-foreground">
+                <span>{{ t("preview.status") }} <span class="font-medium text-foreground">{{ previewStatusLabel }}</span></span>
+                <span>{{ t("preview.stitches") }} <span class="font-medium text-foreground tabular-nums">{{ store.state.graph.nodes.length }}</span></span>
+                <span>{{ t("preview.step") }} <span class="font-medium text-foreground tabular-nums">{{ preview.step }}</span></span>
+                <span class="hidden sm:inline">{{ t("preview.delta") }} <span class="font-medium text-foreground tabular-nums">{{ preview.accDelta.toFixed(6) }}</span></span>
+              </div>
+              <div
+                v-if="toastVisible"
+                role="status"
+                aria-live="polite"
+                class="flex flex-wrap items-center gap-2 rounded border border-red-300 bg-red-50 px-2.5 py-1.5 text-xs text-red-900"
+              >
+                <span class="min-w-0 flex-1">{{ toastMessage }}</span>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    v-if="firstMismatch"
+                    size="xs"
+                    variant="outline"
+                    class="h-6 gap-1 border-red-300 bg-background text-xs text-red-900 hover:bg-red-100"
+                    @click="store.fixCurrentPattern()"
+                  >
+                    <Wrench class="size-3" />
+                    {{ t("preview.fixPattern") }}
+                  </Button>
+                  <Button
+                    v-if="store.canRevertToValid"
+                    size="xs"
+                    variant="outline"
+                    class="h-6 gap-1 border-red-300 bg-background text-xs text-red-900 hover:bg-red-100"
+                    @click="store.revertToLastValid()"
+                  >
+                    <RotateCcw class="size-3" />
+                    {{ t("preview.revert") }}
+                  </Button>
+                  <button type="button" class="cursor-pointer rounded p-0.5 hover:bg-red-200/70" @click="toastVisible = false">
+                    <X class="size-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <VizRenderer
+                  ref="vizRendererRef"
+                  :show-human-target="showBust"
+                  :gizmos-visible="showGizmos"
+                  @status="Object.assign(preview, $event)"
+                  @viz-ready="onVizReady"
+                  @error="onVizError"
+                  @viewport-change="refreshLinks"
+                />
+              </div>
+              <div
+                v-if="store.ui.selectionSource"
+                class="flex shrink-0 items-center justify-between gap-2 rounded-md border border-fuchsia-300 bg-fuchsia-50/90 px-2.5 py-1 text-xs text-fuchsia-950"
+              >
+                <div class="flex min-w-0 items-center gap-2">
+                  <span class="size-2 shrink-0 rounded-full bg-fuchsia-500" />
+                  <span class="truncate font-medium">{{ store.ui.selectionLabel ?? store.ui.selectionSource }}</span>
+                  <span v-if="store.ui.selectedStitchIds.length" class="shrink-0 text-[11px] text-fuchsia-700">
+                    ({{ store.ui.selectedStitchIds.length }} {{ store.ui.selectedStitchIds.length === 1 ? t("preview.stitch") : t("preview.stitchPlural") }})
+                  </span>
+                </div>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  class="h-6 gap-1 px-1.5 text-xs text-fuchsia-800 hover:bg-fuchsia-200/60 hover:text-fuchsia-950"
+                  title="Esc"
+                  @click="store.clearSelection()"
+                >
+                  <X class="size-3" />
+                  {{ t("preview.unselect") }}
+                </Button>
+              </div>
+      </ResizablePanel>
+    </ResizablePanelGroup>
+    <LinkLinesOverlay
+      ref="linkOverlayRef"
+      :container="workspaceHost"
+      :visible-views="visibleViews"
+      :resolve-anchor="resolveLinkAnchor"
+      :enabled="showLinks"
+    />
+    </div>
+
+    <footer class="flex min-h-7 shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-t px-2.5 py-1 text-xs sm:px-3">
+      <span>{{ t("footer.rows") }}: {{ counts.length }}</span>
+      <span>{{ t("footer.needle") }}: {{ stitchesOnNeedle }}</span>
+      <span v-if="firstMismatch" class="text-red-700">
+        R{{ firstMismatch.row }}: {{ firstMismatch.count }}/{{ firstMismatch.expected }}
+      </span>
+      <span v-else class="text-green-700">✓</span>
+      <span v-if="hoveredStitch" class="ms-auto">
+        {{ hoveredStitch.block }} · {{ hoveredStitch.place }}<template v-if="hoveredStitch.passes"> · p{{ hoveredStitch.passes }}</template>
+      </span>
+    </footer>
+
+    <ExportGuideModal
+      :open="exportOpen"
+      :capture-preview="() => viz()?.captureScreenshot() ?? null"
+      :capture-uv-svg="() => gridEditorRef?.getSvgMarkup() ?? null"
+      @close="exportOpen = false"
+    />
+
+    <AlertDialog v-model:open="sampleDialogOpen">
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{{ t("dialog.loadSampleTitle", { name: pendingSample ?? "" }) }}</AlertDialogTitle>
+          <AlertDialogDescription>{{ t("dialog.loadSampleDesc") }}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel @click="pendingSample = null">{{ t("dialog.cancel") }}</AlertDialogCancel>
+          <AlertDialogAction @click="confirmSample">{{ t("dialog.load") }}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  </div>
 </template>
-
-<style lang="scss">
-.editor-view {
-  display: grid;
-  grid-template-columns: minmax(360px, 43%) minmax(420px, 57%);
-  width: 100%;
-  gap: 0.8rem;
-  height: 100%;
-  overflow: hidden;
-}
-
-.editors-panel,
-.preview-panel {
-  border: var(--border-container);
-  padding: 0.65rem;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  width: 100%;
-}
-
-.tabs {
-  display: flex;
-  gap: 0.35rem;
-  margin-bottom: 0.55rem;
-}
-
-.tab {
-  border: var(--border-container);
-  background: var(--color-background);
-  color: var(--color-text);
-  padding: 0.25rem 0.68rem;
-  cursor: pointer;
-}
-
-.tab.active {
-  background: var(--color-background-mute);
-  border-color: var(--color-border-hover);
-}
-
-.editor-content {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-
-.knit-preview {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-}
-
-.preview-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-bottom: 0.5rem;
-}
-
-.target-control {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-  margin-bottom: 0.5rem;
-}
-
-.stats-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 0.8rem;
-  color: var(--color-text);
-  margin-bottom: 0.45rem;
-}
-
-.preview-stale {
-  margin: 0 0 0.45rem;
-  padding: 0.45rem 0.6rem;
-  color: var(--color-text);
-  background: var(--color-background-soft);
-  border: var(--border-container);
-}
-
-.drawing-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  margin-bottom: 0.45rem;
-  padding: 0.45rem;
-  background: var(--color-background-soft);
-  border: var(--border-container);
-}
-
-.drawing-tools {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.toast {
-  margin-bottom: 0.5rem;
-  padding: 0.5rem 0.7rem;
-  border-radius: 0.35rem;
-  border: 1px solid;
-  font-size: 0.92rem;
-}
-
-.toast-error {
-  color: #7a1f1f;
-  background: #ffe8e8;
-  border-color: #e99a9a;
-}
-
-.control-group {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  font-size: 0.9rem;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.control-heading {
-  display: flex;
-  align-items: center;
-  margin-right: 0.2rem;
-}
-
-.control-group input[type="checkbox"] {
-  cursor: pointer;
-}
-
-.control-group input[type="color"] {
-  width: 2.5rem;
-  height: 1.8rem;
-  cursor: pointer;
-  border: var(--border-container);
-}
-
-@media (max-width: 980px) {
-  .editor-view {
-    grid-template-columns: 1fr;
-    height: auto;
-  }
-
-  .preview-panel,
-  .editors-panel {
-    min-height: 460px;
-  }
-}
-</style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import Btn from "@/components/ui/Btn.vue";
+import { Button } from "@/components/ui/button";
 import { ROUTE_PATHS } from "@/constants/routes";
 </script>
 
@@ -7,16 +7,16 @@ import { ROUTE_PATHS } from "@/constants/routes";
   <main>
     <div>
       <!-- <h1>KnitViz</h1> -->
-      <h2>Visualize your knitting patterns in 3D!</h2>
-      <Btn @click="$router.push(ROUTE_PATHS.VIZ)" :btn_height="'3rem'">Start Visualizing</Btn>
+      <h2 class="text-xl">Visualize your knitting patterns in 3D!</h2>
+      <Button @click="$router.push(ROUTE_PATHS.VIZ)">Start Visualizing</Button>
       <div>
         A few words of caution: this is an early prototype, and the 3D visualization is still a work in progress.
-        <ul>
+        <ul class="list-disc pl-10">
           <li>It is not yet optimized for performance, so it may be slow on large patterns.</li>
           <li>It is not yet fully tested, so there may be bugs.</li>
           <li>You may need to reload after running one simulation/run.</li>
         </ul>
-        >Start anyways? <Btn @click="$router.push(ROUTE_PATHS.VIZ)" :btn_height="'1rem'">Yes</Btn>
+        >Start anyways? <Button @click="$router.push(ROUTE_PATHS.VIZ)">Yes</Button>
       </div>
     </div>
   </main>

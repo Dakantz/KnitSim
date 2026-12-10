@@ -1,300 +1,227 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import * as Blockly from "blockly";
-import Btn from "@/components/ui/Btn.vue";
-import type { GraphSnapshot } from "@/knitgraph/snapshot";
+import { AlignLeft, ChevronsDownUp, ChevronsUpDown, Crosshair, Maximize2, ZoomIn, ZoomOut } from "@lucide/vue";
+import { registerBlocks } from "@/blocks";
+import { knitToolbox } from "@/blocks/toolbox";
+import { loadWorkspaceJson, type WorkspaceJson } from "@/blocks/workspaceJson";
+import { Button } from "@/components/ui/button";
+import { useI18n } from "@/i18n";
 import { useGlobalEditorStore } from "@/stores/globalEditorStore";
-import {
-  ensureKnitBlocklyRegistered,
-  useBlocklySamplesStore,
-  knitToolbox,
-  workspaceToKnitCode,
-} from "@/stores/samples/blocklysamples";
-import { visualAdapter } from "@/components/editor/adapters/visualAdapter";
-import type { VisualEditorState } from "@/components/editor/editor.types";
 
-const emit = defineEmits<{
-  (e: "generate", payload: { graph: GraphSnapshot; visual: VisualEditorState }): void;
-  (e: "needs-generate"): void;
-}>();
-
-const props = defineProps<{
-  isActive: boolean;
-}>();
-
+const emit = defineEmits<{ "viewport-change": [] }>();
 const store = useGlobalEditorStore();
-const samplesStore = useBlocklySamplesStore();
-const sampleNames = samplesStore.names;
+const { t } = useI18n();
+const blocklyDiv = ref<HTMLDivElement | null>(null);
+const allCollapsed = ref(false);
+let workspace: Blockly.WorkspaceSvg | null = null;
+let lastSaved: WorkspaceJson | null = null;
+let loadGroup = "";
+let warnedBlockId: string | null = null;
+const resizeObserver = new ResizeObserver(() => {
+  if (!workspace || !blocklyDiv.value) return;
+  const visible = blocklyDiv.value.clientWidth > 0 && blocklyDiv.value.clientHeight > 0;
+  if (!visible) return;
+  Blockly.svgResize(workspace);
+  if (store.ui.selectedBlockId) {
+    scrollToBlock(store.ui.selectedBlockId);
+  }
+  emit("viewport-change");
+});
 
-const blocklyDiv = ref<HTMLElement | null>(null);
-const blocklyContainer = ref<HTMLElement | null>(null);
-let workspace: ReturnType<typeof Blockly.inject> | null = null;
-const resizeObserver = ref<ResizeObserver | null>(null);
-const blockIdsByLine = ref<Record<number, string>>({});
+const selectedLabel = computed(() => {
+  const id = store.ui.selectedBlockId;
+  const block = id ? workspace?.getBlockById(id) : null;
+  return block ? block.type.replace(/^knit_/, "").replace(/_/g, " ") : null;
+});
 
-const lastLoadedWorkspaceJson = ref("");
+const showError = () => {
+  if (warnedBlockId) workspace?.getBlockById(warnedBlockId)?.setWarningText(null);
+  const error = store.state.error;
+  warnedBlockId = error?.blockId ?? null;
+  if (error && warnedBlockId) workspace?.getBlockById(warnedBlockId)?.setWarningText(error.message);
+};
 
-const workspaceOptions = {
-  toolbox: knitToolbox,
-  scrollbars: true,
-  trashcan: true,
-} as const;
-
-const parseWorkspaceState = (workspaceJson: string) => {
+const loadWorkspace = (json: WorkspaceJson, recordUndo: boolean) => {
+  if (!workspace) return;
+  loadGroup = Blockly.utils.idGenerator.genUid();
   try {
-    return JSON.parse(workspaceJson);
+    loadWorkspaceJson(json, workspace, loadGroup, recordUndo);
   } catch (error) {
-    console.warn("Invalid Blockly workspace JSON, clearing workspace:", error);
-    return null;
+    console.warn("Workspace not loaded", error);
   }
+  showError();
 };
 
-const injectWorkspace = () => {
-  if (!blocklyDiv.value) {
-    return null;
-  }
-
-  return Blockly.inject(blocklyDiv.value, workspaceOptions);
+const stitchesOf = (blockId: string | null) => {
+  const block = blockId ? workspace?.getBlockById(blockId) : null;
+  if (!block) return [];
+  const following = new Set(block.getNextBlock()?.getDescendants(false));
+  return block
+    .getDescendants(false)
+    .filter((inner) => !following.has(inner))
+    .flatMap((inner) => store.index.nodesOf(inner.id));
 };
 
-const disposeWorkspace = () => {
-  if (!workspace) {
-    return;
-  }
-
-  const currentWorkspace = workspace;
-  workspace = null;
-
-  if (typeof currentWorkspace.isDisposed === "function" && currentWorkspace.isDisposed()) {
-    return;
-  }
-
-  const activeMainWorkspace = Blockly.getMainWorkspace();
-  if (activeMainWorkspace && activeMainWorkspace.id === currentWorkspace.id) {
-    currentWorkspace.dispose();
-  }
+const blockLabel = (blockId: string | null) => {
+  const block = blockId ? workspace?.getBlockById(blockId) : null;
+  return block ? block.type.replace(/^knit_/, "").replace(/_/g, " ") : "block";
 };
 
-const syncWorkspace = (workspaceJson: string, force = false) => {
-  if (!props.isActive || !workspace) {
+const onChange = (event: Blockly.Events.Abstract) => {
+  if (event.type === Blockly.Events.VIEWPORT_CHANGE) {
+    emit("viewport-change");
     return;
   }
-
-  if (!workspaceJson) {
-    workspace.clear();
-    lastLoadedWorkspaceJson.value = "";
+  if (event.type === Blockly.Events.CLICK) {
+    const click = event as Blockly.Events.Click;
+    if (click.targetType === "workspace") {
+      if (store.ui.selectionSource === "blocks") store.clearSelection();
+      return;
+    }
+    if (click.targetType === "block" && click.blockId) {
+      store.select({
+        source: "blocks",
+        blockId: click.blockId,
+        stitchIds: stitchesOf(click.blockId),
+        label: `Blockly · ${blockLabel(click.blockId)}`,
+        toggle: true,
+      });
+    }
     return;
   }
-
-  if (!force && workspaceJson === lastLoadedWorkspaceJson.value) {
-    return;
-  }
-
-  const state = parseWorkspaceState(workspaceJson);
-  if (!state) {
-    workspace.clear();
-    lastLoadedWorkspaceJson.value = "";
-    return;
-  }
-
-  Blockly.Events.disable();
-
-  try {
-    workspace.clear();
-    Blockly.serialization.workspaces.load(state, workspace, { recordUndo: false });
-  } finally {
-    Blockly.Events.enable();
-  }
-
-  lastLoadedWorkspaceJson.value = workspaceJson;
-  resizeBlockly();
+  if (event.isUiEvent || event.group === loadGroup || !workspace) return;
+  lastSaved = Blockly.serialization.workspaces.save(workspace) as WorkspaceJson;
+  store.setWorkspace(lastSaved);
 };
 
-const applySample = (name: string) => {
-  if (!props.isActive) {
-    return;
+const scrollToBlock = (blockId: string | null) => {
+  if (!workspace || !blockId) return;
+  if (!blocklyDiv.value || blocklyDiv.value.clientWidth === 0 || blocklyDiv.value.clientHeight === 0) return;
+  const block = workspace.getBlockById(blockId);
+  if (!block) return;
+  for (let parent = block.getSurroundParent(); parent; parent = parent.getSurroundParent()) {
+    if (parent.isCollapsed()) parent.setCollapsed(false);
   }
+  Blockly.svgResize(workspace);
+  workspace.centerOnBlock(block.id);
+  workspace.highlightBlock(block.id);
+  emit("viewport-change");
+};
 
-  const workspaceJson = samplesStore.getWorkspaceJson(name);
-  if (!workspaceJson) {
-    return;
+const zoomBy = (amount: number) => workspace?.zoomCenter(amount);
+const fitView = () => workspace?.zoomToFit();
+const centerView = () => workspace?.scrollCenter();
+const cleanUp = () => workspace?.cleanUp();
+
+const toggleCollapseAll = () => {
+  if (!workspace) return;
+  allCollapsed.value = !allCollapsed.value;
+  for (const block of workspace.getAllBlocks(false)) {
+    if (block.type === "knit_row" || block.type === "knit_repeat") block.setCollapsed(allCollapsed.value);
   }
-
-  syncWorkspace(workspaceJson, true);
-  emit("needs-generate");
 };
 
 onMounted(() => {
-  ensureKnitBlocklyRegistered();
-  workspace = injectWorkspace();
-
-  if (!workspace) {
-    return;
-  }
-
-  const { workspaceJson } = visualAdapter.fromStore(store.state);
-
-  if (props.isActive) {
-    syncWorkspace(workspaceJson);
-  }
-
-  if (blocklyContainer.value) {
-    resizeObserver.value = new ResizeObserver(() => {
-      resizeBlockly();
-    });
-    resizeObserver.value.observe(blocklyContainer.value);
-  }
+  registerBlocks();
+  workspace = Blockly.inject(blocklyDiv.value!, {
+    toolbox: knitToolbox,
+    scrollbars: true,
+    trashcan: true,
+    grid: { spacing: 20, length: 2, colour: "#e2e8f0", snap: true },
+    zoom: { controls: false, wheel: true, startScale: 0.95, maxScale: 2, minScale: 0.4, scaleSpeed: 1.15 },
+    move: { scrollbars: true, drag: true, wheel: true },
+  });
+  loadWorkspace(store.state.workspace, false);
+  workspace.addChangeListener(onChange);
+  resizeObserver.observe(blocklyDiv.value!);
 });
-
-const saveWorkspace = () => {
-  if (!workspace) {
-    return "";
-  }
-  const state = Blockly.serialization.workspaces.save(workspace);
-  return JSON.stringify(state);
-};
-
-const resizeBlockly = () => {
-  if (workspace) {
-    Blockly.svgResize(workspace);
-  }
-};
-
-const generate = () => {
-  if (!workspace) {
-    return;
-  }
-
-  const workspaceJson = saveWorkspace();
-  lastLoadedWorkspaceJson.value = workspaceJson;
-  const blockIds: Record<number, string> = {};
-  const code = workspaceToKnitCode(workspace)
-    .split("\n")
-    .map((line, index) => {
-      const blockId = line.match(/\/\* knit-block:(.*?) \*\//)?.[1];
-      if (blockId) {
-        blockIds[index + 1] = blockId;
-      }
-      return line.replace(/\s*\/\* knit-block:.*? \*\//, "");
-    })
-    .join("\n");
-  blockIdsByLine.value = blockIds;
-  
-  emit(
-    "generate",
-    visualAdapter.toStore({
-      workspaceJson,
-      code,
-    }),
-  );
-};
-
-const getBlockElement = (lineNumber: number) => {
-  const blockId = blockIdsByLine.value[lineNumber];
-  return (blockId && workspace?.getBlockById(blockId)?.getSvgRoot()) || null;
-};
-
-const reset = () => {
-  if (workspace) {
-    workspace.clear();
-  }
-};
-
-const stopRevisionWatch = watch(
-  () => store.state.revision,
-  () => {
-    if (!props.isActive) {
-      return;
-    }
-
-    const { workspaceJson } = visualAdapter.fromStore(store.state);
-    syncWorkspace(workspaceJson);
-  },
-);
-
-watch(
-  () => props.isActive,
-  (isActive) => {
-    if (!isActive) {
-      return;
-    }
-
-    const { workspaceJson } = visualAdapter.fromStore(store.state);
-    syncWorkspace(workspaceJson);
-  },
-);
 
 onBeforeUnmount(() => {
-  stopRevisionWatch();
-
-  if (resizeObserver.value) {
-    resizeObserver.value.disconnect();
-    resizeObserver.value = null;
-  }
-
-  if (workspace) {
-    disposeWorkspace();
-  }
+  resizeObserver.disconnect();
+  workspace?.dispose();
+  workspace = null;
 });
 
-defineExpose({
-  generate,
-  reset,
-  getBlockElement,
+watch(() => store.state.workspace, (json) => json !== lastSaved && loadWorkspace(json, true));
+watch(() => store.state.error, showError);
+watch(() => store.index, () => {
+  if (store.ui.selectionSource === "blocks" && store.ui.selectedBlockId) {
+    store.ui.selectedStitchIds = stitchesOf(store.ui.selectedBlockId);
+  }
 });
+watch(
+  () => [store.ui.selectedBlockId, store.ui.selectionSource, store.ui.selectedStitchIds] as const,
+  ([blockId, source]) => {
+    if (!blockId) {
+      if (store.ui.hoveredNodeId === null) workspace?.highlightBlock(null);
+      return;
+    }
+    if (source !== "blocks") scrollToBlock(blockId);
+  },
+);
+watch(
+  () => store.ui.hoveredNodeId,
+  (nodeId) => workspace?.highlightBlock(nodeId === null ? store.ui.selectedBlockId : store.index.blockOf(nodeId)),
+);
+
+const getBlockRect = (blockId: string): DOMRect | null => {
+  const host = blocklyDiv.value?.getBoundingClientRect();
+  const root = workspace?.getBlockById(blockId)?.getSvgRoot();
+  if (!host || !root) return null;
+  const rect = root.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return null;
+  const left = Math.max(rect.left, host.left);
+  const top = Math.max(rect.top, host.top);
+  const right = Math.min(rect.right, host.right);
+  const bottom = Math.min(rect.bottom, host.bottom);
+  return right > left && bottom > top ? new DOMRect(left, top, right - left, bottom - top) : null;
+};
+
+const revealSelection = () => {
+  if (store.ui.selectedBlockId) scrollToBlock(store.ui.selectedBlockId);
+};
+
+defineExpose({ undo: (redo: boolean) => workspace?.undo(redo), getBlockRect, revealSelection });
 </script>
 
 <template>
-  <section class="visual-editor">
-    <div class="toolbar">
-      <div class="sample-bar" v-if="sampleNames.length > 0">
-        <span>Visual Samples</span>
-        <Btn btn_width="7.5rem" btn_height="2.6rem" v-for="name in sampleNames" :key="name" @click="applySample(name)">
-          {{ name }}
-        </Btn>
-      </div>
-      <Btn btn_width="6.5rem" btn_height="2.6rem" @click="reset">Reset</Btn>
-    </div>
-
-    <div ref="blocklyContainer" class="blockly-container">
-      <div ref="blocklyDiv" class="blockly-editor"></div>
-    </div>
+  <section class="flex h-full min-h-0 flex-col gap-1.5 rounded-md border bg-background p-2">
+    <header class="flex flex-wrap items-center gap-1 border-b pb-1.5 text-xs">
+      <Button size="icon-xs" variant="outline" :title="t('blockly.zoomIn')" @click="zoomBy(1)">
+        <ZoomIn />
+      </Button>
+      <Button size="icon-xs" variant="outline" :title="t('blockly.zoomOut')" @click="zoomBy(-1)">
+        <ZoomOut />
+      </Button>
+      <Button size="xs" variant="outline" class="gap-1" @click="fitView">
+        <Maximize2 class="size-3" />
+        {{ t("blockly.fit") }}
+      </Button>
+      <Button size="xs" variant="outline" class="gap-1" @click="centerView">
+        <Crosshair class="size-3" />
+        {{ t("blockly.center") }}
+      </Button>
+      <Button size="xs" variant="outline" class="gap-1" @click="cleanUp">
+        <AlignLeft class="size-3" />
+        {{ t("blockly.tidy") }}
+      </Button>
+      <Button size="xs" variant="outline" class="gap-1" @click="toggleCollapseAll">
+        <ChevronsUpDown v-if="allCollapsed" class="size-3" />
+        <ChevronsDownUp v-else class="size-3" />
+        {{ allCollapsed ? t("blockly.expand") : t("blockly.collapse") }}
+      </Button>
+      <span v-if="selectedLabel" class="ml-auto rounded bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+        {{ selectedLabel }}
+      </span>
+    </header>
+    <div ref="blocklyDiv" class="visual-editor min-h-0 flex-1 overflow-hidden rounded-md border"></div>
   </section>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .visual-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-  height: 100%;
-  min-height: 0;
-}
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex-wrap: wrap;
-}
-
-.sample-bar {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex-wrap: wrap;
-}
-
-.blockly-container {
-  border: 1px solid #b8b7b7;
-  flex: 1;
-  min-height: 300px;
-  overflow: hidden;
-  border-radius: 0.4rem;
-}
-
-.blockly-editor {
   width: 100%;
-  height: 100%;
+  min-height: 0;
 }
 </style>
