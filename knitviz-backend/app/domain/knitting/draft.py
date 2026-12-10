@@ -102,7 +102,7 @@ class DraftPattern(BaseModel):
     mode: ModeLiteral
     color: Optional[str] = Field(default=None, pattern=HEX)
     rows_per_10cm: Optional[float] = Field(default=None, gt=0, le=200)
-    sections: list[DraftSection] = Field(min_length=1)
+    sections: list[DraftSection] = Field(min_length=1, max_length=200)
 
 
 def _st(stitch: str, count: int) -> Optional[dict[str, Any]]:

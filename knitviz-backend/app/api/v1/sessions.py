@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,8 +36,8 @@ class AgentContextModel(BaseModel):
     cast_on: int = Field(ge=0, le=5000)
     mode: Literal["FLAT", "ROUND"] = "FLAT"
     total_rows: int = Field(ge=0, le=2000)
-    mismatches: list[str] = Field(default_factory=list, max_length=20)
-    rows_summary: list[str] = Field(default_factory=list, max_length=50)
+    mismatches: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=20)
+    rows_summary: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=50)
 
 
 class CreateSessionRequest(BaseModel):

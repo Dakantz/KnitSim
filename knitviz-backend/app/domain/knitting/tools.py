@@ -706,7 +706,8 @@ def execute_tool(session: Session, name: str, args: dict[str, Any]) -> tuple[dic
     ui_action: Optional[dict[str, Any]] = None
 
     if name == "search_patterns":
-        matches = search_patterns(str(args.get("query", "")), int(args.get("limit", 5)))
+        limit = _as_int(args.get("limit"), 1, 10) or 5
+        matches = search_patterns(str(args.get("query", ""))[:200], limit)
         result = {"matches": matches}
     elif name == "get_state":
         if session.context:
@@ -889,8 +890,8 @@ def execute_tool(session: Session, name: str, args: dict[str, Any]) -> tuple[dic
             ui_action = {"type": "paint_uv", "changes": changes}
     elif name == "load_sample":
         sample_name = str(args.get("name") or "").strip()
-        if not sample_name:
-            result = {"error": "Field 'name' is required"}
+        if not sample_name or len(sample_name) > 100:
+            result = {"error": "Field 'name' must be 1..100 characters"}
         else:
             known = next((e for e in PATTERNS_DB if sample_name.lower() in (e["id"].lower(), e["name"].lower())), None)
             result = {"ok": True, "sample": sample_name}

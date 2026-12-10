@@ -21,6 +21,8 @@ from app.sessions.base import SessionRecord
 log = logging.getLogger("knitsim.llm.agent")
 
 MAX_HISTORY_MESSAGES = 40
+MAX_HISTORY_CHARS = 24_000
+MAX_TOOL_RESULT_CHARS = 4_000
 MAX_AGENT_STEPS = 6
 MAX_TOOL_CALLS_PER_TURN = 8
 MAX_EXTRACTS_PER_TURN = 1
@@ -30,15 +32,50 @@ def _reject_nan(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r}")
 
 
+def _message_chars(msg: dict[str, Any]) -> int:
+    total = len(str(msg.get("content") or ""))
+    if "tool_calls" in msg:
+        total += len(json.dumps(msg["tool_calls"], allow_nan=False))
+    return total
+
+
+def _serialize_tool_result(result: dict[str, Any]) -> str:
+    encoded = json.dumps(result, allow_nan=False)
+    if len(encoded) <= MAX_TOOL_RESULT_CHARS:
+        return encoded
+    summary: dict[str, Any] = {"truncated": True}
+    for key in ("ok", "error", "sections", "math_ok", "cast_on", "mode", "painted", "skipped"):
+        if key in result:
+            summary[key] = result[key]
+    summary["preview"] = encoded[: MAX_TOOL_RESULT_CHARS - 256]
+    return json.dumps(summary, allow_nan=False)
+
+
 def trim_history(messages: list[dict[str, Any]], protect_last: int = 0) -> None:
-    """Keep system message + newest history without ever starting on an orphaned tool result."""
-    if len(messages) <= MAX_HISTORY_MESSAGES + 1:
+    """Keep system message + newest history within both message-count and character budgets.
+
+    Never splits a tool_calls/tool-result pair so upstream chat APIs always receive valid turn order.
+    """
+    if len(messages) <= 1:
         return
-    keep = min(max(MAX_HISTORY_MESSAGES, protect_last), len(messages) - 1)
-    tail = messages[-keep:]
-    while tail and tail[0].get("role") == "tool":
-        tail.pop(0)
-    messages[:] = [messages[0]] + tail
+    system = messages[0]
+    tail = messages[1:]
+    protected = min(max(0, protect_last), len(tail))
+
+    if len(tail) > max(MAX_HISTORY_MESSAGES, protected):
+        tail = tail[-max(MAX_HISTORY_MESSAGES, protected) :]
+        while len(tail) > protected and tail[0].get("role") != "user":
+            tail.pop(0)
+
+    total_chars = sum(_message_chars(m) for m in tail)
+    while total_chars > MAX_HISTORY_CHARS and len(tail) > protected:
+        removed = tail.pop(0)
+        total_chars -= _message_chars(removed)
+        # Drop the remainder of the evicted turn (assistant/tool messages) so history always starts on a user turn.
+        while len(tail) > protected and tail[0].get("role") != "user":
+            total_chars -= _message_chars(tail.pop(0))
+
+    messages[:] = [system] + tail
 
 
 def _extract_result(extracted: dict[str, Any]) -> dict[str, Any]:
@@ -117,6 +154,8 @@ async def _run_agent_turn_inner(client: LlmClient, session: SessionRecord, user_
 
     user_msg = {"role": "user", "content": user_message}
     session.messages.append(user_msg)
+    # Trim stale older turns BEFORE calling upstream so heavy multi-turn chats never overflow model context.
+    trim_history(session.messages, protect_last=1)
     turn_start = len(session.messages) - 1
 
     steps: list[dict[str, Any]] = []
@@ -225,7 +264,7 @@ async def _run_agent_turn_inner(client: LlmClient, session: SessionRecord, user_
                     "role": "tool",
                     "tool_call_id": tc.get("id") or f"call_{len(steps)}",
                     "name": name,
-                    "content": json.dumps(result, allow_nan=False),
+                    "content": _serialize_tool_result(result),
                 }
             )
 

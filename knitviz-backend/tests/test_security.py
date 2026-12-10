@@ -364,6 +364,159 @@ class SecurityAdversarialTests(unittest.IsolatedAsyncioTestCase):
         res_uv, _ = execute_tool(rec, "paint_uv", {"cells": [{"address": "__proto__|0|0", "color": "#ff0000"}]})
         self.assertEqual(res_uv["painted"], 0)
 
+    async def test_heavy_context_trimming_never_overflows_or_orphans_tools(self) -> None:
+        from app.services.llm.agent import MAX_HISTORY_CHARS
+
+        seen_payload_sizes: list[int] = []
+        turn_idx = {"n": 0}
+
+        def echoing_upstream(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            msgs = body["messages"]
+            # System message first, first non-system message must always be a user message (valid alternation)
+            self.assertEqual(msgs[0]["role"], "system")
+            self.assertEqual(msgs[1]["role"], "user")
+            # Never start non-system messages on an orphaned tool result
+            non_sys = msgs[1:]
+            seen_payload_sizes.append(sum(len(str(m.get("content") or "")) for m in non_sys))
+            turn_idx["n"] += 1
+            # Alternate between tool-calling turns and plain replies to exercise turn-pair eviction
+            if turn_idx["n"] % 3 == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": f"tc_{turn_idx['n']}",
+                                            "type": "function",
+                                            "function": {"name": "get_state", "arguments": "{}"},
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ]
+                    },
+                )
+            return _ok_reply("Acknowledged " + ("x" * 1500))
+
+        app = create_app(
+            _make_settings(rate_limit_chat_per_min=50, max_turns_per_session=20, max_body_bytes=64 * 1024),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(echoing_upstream)),
+        )
+        async with self._client_for(app) as client:
+            sid = (await client.post("/api/v1/sessions", json={})).json()["session_id"]
+            for i in range(10):
+                heavy_msg = f"Turn {i}: " + ("Please explain yarn tension and swatch gauge notes. " * 170)  # ~8,800 chars each (~88 KB total across 10 turns)
+                r = await client.post(
+                    f"/api/v1/sessions/{sid}/chat",
+                    json={"message": heavy_msg, "context_text": "Row 1: k10\n" * 300},
+                )
+                self.assertEqual(r.status_code, 200, f"turn {i}: {r.text}")
+
+            rec = await app.state.container.sessions.get(sid)
+            stored_chars = sum(len(str(m.get("content") or "")) for m in rec.messages[1:])
+            self.assertLessEqual(stored_chars, MAX_HISTORY_CHARS)
+            self.assertEqual(rec.messages[1]["role"], "user")
+            # Even with 90 KB sent across 10 turns, upstream prompt stayed tightly bounded (< 32 KB)
+            self.assertLess(max(seen_payload_sizes), MAX_HISTORY_CHARS + 16_000)
+
+    async def test_buffer_overflow_utf8_bytes_context_items_draft_bomb_and_tool_loop_cap(self) -> None:
+        from app.domain.knitting.draft import DraftPattern
+        from app.domain.knitting.tools import execute_tool
+        from app.sessions.base import SessionRecord
+        from pydantic import ValidationError
+
+        # 1. Draft section bomb (>200 non-row sections) rejected by Pydantic
+        with self.assertRaises(ValidationError):
+            DraftPattern.model_validate(
+                {
+                    "cast_on": 10,
+                    "mode": "FLAT",
+                    "sections": [{"kind": "skip", "note": "x"} for _ in range(250)],
+                }
+            )
+
+        # 2. load_sample name length & search_patterns limit clamped safely
+        rec = SessionRecord()
+        res_long_sample, act = execute_tool(rec, "load_sample", {"name": "a" * 500})
+        self.assertIn("error", res_long_sample)
+        self.assertIsNone(act)
+        res_search, _ = execute_tool(rec, "search_patterns", {"query": "scarf", "limit": 999999})
+        self.assertLessEqual(len(res_search["matches"]), 10)
+
+        # 3. Malicious LLM attempting infinite tool-call loop is strictly capped
+        def runaway_tool_llm(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"call_{i}",
+                                        "type": "function",
+                                        "function": {"name": "get_state", "arguments": "{}"},
+                                    }
+                                    for i in range(12)
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                },
+            )
+
+        app = create_app(
+            _make_settings(rate_limit_chat_per_min=20, max_body_bytes=128 * 1024),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(runaway_tool_llm)),
+        )
+        async with self._client_for(app) as client:
+            sid = (await client.post("/api/v1/sessions", json={})).json()["session_id"]
+
+            # 4-byte emoji message: 9000 chars (< 12000 char cap) but 36000 UTF-8 bytes (> 32768 byte cap) -> 400
+            r_bytes = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "\U0001f9f6" * 9000})
+            self.assertEqual(r_bytes.status_code, 400)
+
+            # Oversized per-item context rows_summary (>200 chars per item) -> 422
+            r_ctx_item = await client.post(
+                f"/api/v1/sessions/{sid}/chat",
+                json={
+                    "message": "hi",
+                    "context": {
+                        "cast_on": 10,
+                        "mode": "FLAT",
+                        "total_rows": 2,
+                        "rows_summary": ["x" * 500],
+                    },
+                },
+            )
+            self.assertEqual(r_ctx_item.status_code, 422)
+
+            # Duplicate Origin header smuggling -> 400
+            r_dup = await client.get(
+                "/api/v1/health",
+                headers=[("Origin", "http://localhost:5173"), ("Origin", "http://evil.example")],
+            )
+            self.assertEqual(r_dup.status_code, 400)
+
+            # Runaway tool loop terminates boundedly instead of hanging
+            r_loop = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "loop forever"})
+            self.assertEqual(r_loop.status_code, 200)
+            steps = r_loop.json()["steps"]
+            ok_steps = [s for s in steps if "error" not in s["result"]]
+            err_steps = [s for s in steps if "Tool call limit" in str(s["result"].get("error", ""))]
+            self.assertEqual(len(ok_steps), 8)
+            self.assertGreater(len(err_steps), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
