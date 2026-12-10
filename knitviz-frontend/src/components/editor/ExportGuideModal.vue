@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
 import { Check, Copy, Download, Loader2, Printer, RotateCcw, Sparkles, X } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,15 @@ const polishedText = ref<string | null>(null);
 const polishing = ref(false);
 const polishError = ref("");
 const copied = ref(false);
+let polishController: AbortController | null = null;
+let polishRunId = 0;
+
+const cancelPolish = () => {
+  polishRunId += 1;
+  polishController?.abort();
+  polishController = null;
+  polishing.value = false;
+};
 
 const title = computed(() => store.matchingSample ?? t("export.customTitle"));
 const guideText = computed(() =>
@@ -37,6 +46,7 @@ const activeGuideText = computed(() => polishedText.value ?? guideText.value);
 const renderedGuideHtml = computed(() => renderGuideHtml(activeGuideText.value));
 
 watch(locale, () => {
+  cancelPolish();
   polishedText.value = null;
   polishError.value = "";
 });
@@ -44,7 +54,10 @@ watch(locale, () => {
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      cancelPolish();
+      return;
+    }
     previewDataUrl.value = props.capturePreview();
     uvSvgMarkup.value = props.captureUvSvg();
     polishedText.value = null;
@@ -62,13 +75,21 @@ watch(
   },
 );
 
+onUnmounted(cancelPolish);
+
 const polishWithAi = async () => {
   if (polishing.value) return;
+  const myRun = ++polishRunId;
+  const myController = new AbortController();
+  polishController = myController;
   polishError.value = "";
   polishing.value = true;
   try {
-    polishedText.value = await polishPatternGuide(title.value, guideText.value, locale.value);
+    const result = await polishPatternGuide(title.value, guideText.value, locale.value, myController.signal);
+    if (polishRunId !== myRun || myController.signal.aborted) return;
+    polishedText.value = result;
   } catch (error) {
+    if (polishRunId !== myRun || myController.signal.aborted || (error as Error)?.name === "AbortError") return;
     if (error instanceof BackendApiError && error.code === "rate_limited") {
       polishError.value = error.retryAfterSeconds > 0
         ? t("ai.errRateLimitedWait", { seconds: error.retryAfterSeconds })
@@ -79,7 +100,10 @@ const polishWithAi = async () => {
       polishError.value = error instanceof Error ? error.message : t("ai.errGeneric");
     }
   } finally {
-    polishing.value = false;
+    if (polishController === myController) {
+      polishing.value = false;
+      polishController = null;
+    }
   }
 };
 

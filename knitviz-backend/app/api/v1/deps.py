@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from typing import Awaitable, TypeVar
 
 from fastapi import HTTPException, Request
 
@@ -11,6 +13,37 @@ from app.jobs.base import JobRunner
 from app.security.rate_limit import RateLimiter, client_ip_from_request
 from app.services.llm.client import LlmClient
 from app.sessions.base import SessionStore
+
+_T = TypeVar("_T")
+
+
+class ClientDisconnectedError(Exception):
+    """Raised when the HTTP client aborts/disconnects while an upstream call is running."""
+
+
+async def run_until_disconnected(request: Request, coro: Awaitable[_T], *, poll_interval: float = 0.1) -> _T:
+    """Run `coro`, cancelling it promptly if the client closes the connection (e.g. Stop / reload)."""
+    work_task: asyncio.Task[_T] = asyncio.create_task(coro)
+
+    async def _watch_disconnect() -> None:
+        while not await request.is_disconnected():
+            await asyncio.sleep(poll_interval)
+
+    watch_task = asyncio.create_task(_watch_disconnect())
+    try:
+        done, pending = await asyncio.wait({work_task, watch_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if work_task in done:
+            return work_task.result()
+        raise ClientDisconnectedError()
+    except asyncio.CancelledError:
+        work_task.cancel()
+        watch_task.cancel()
+        await asyncio.gather(work_task, watch_task, return_exceptions=True)
+        raise
 
 
 @dataclass

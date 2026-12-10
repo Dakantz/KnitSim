@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, toRaw, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, toRaw, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
 import { AlertCircle, ArrowUp, FileText, Loader2, RotateCcw, Sparkles, Square, Undo2, X } from "@lucide/vue";
 import type { WorkspaceJson } from "@/blocks/workspaceJson";
@@ -63,6 +63,7 @@ const errorText = ref("");
 const feedRef = ref<HTMLDivElement | null>(null);
 const composerRef = ref<HTMLTextAreaElement | null>(null);
 let controller: AbortController | null = null;
+let chatRunId = 0;
 
 const MAX_INPUT_CHARS = 12_000;
 const showCharCount = computed(() => draftInput.value.length > MAX_INPUT_CHARS * 0.75);
@@ -230,6 +231,11 @@ const send = async () => {
   const text = draftInput.value.trim();
   if (!text || loading.value || inputTooLong.value) return;
 
+  const myRun = ++chatRunId;
+  const myController = new AbortController();
+  controller = myController;
+  const signal = myController.signal;
+
   errorText.value = "";
   importHint.value = false;
   loading.value = true;
@@ -240,26 +246,29 @@ const send = async () => {
   void nextTick(resizeComposer);
   void scrollFeedToBottom();
 
-  controller = new AbortController();
-  const signal = controller.signal;
-
   try {
     if (!sessionId.value) {
       const created = await createChatSession(signal);
+      if (chatRunId !== myRun || signal.aborted) return;
       sessionId.value = created.session_id;
     }
+    const activeSessionId = sessionId.value;
     const context = buildAgentContext(toRaw(store.state.workspace), store.state.graph);
 
     let response;
     try {
-      response = await sendChatTurn(sessionId.value, text, context, signal);
+      response = await sendChatTurn(activeSessionId, text, context, signal);
     } catch (error) {
+      if (chatRunId !== myRun || signal.aborted) return;
       // Session may have expired (TTL/LRU eviction); create a fresh session once and retry seamlessly.
       if (!(error instanceof BackendApiError) || error.code !== "not_found") throw error;
       const recreated = await createChatSession(signal);
+      if (chatRunId !== myRun || signal.aborted) return;
       sessionId.value = recreated.session_id;
-      response = await sendChatTurn(sessionId.value, text, context, signal);
+      response = await sendChatTurn(recreated.session_id, text, context, signal);
     }
+
+    if (chatRunId !== myRun || signal.aborted) return;
 
     const ctx = actionContext();
     let mutated = false;
@@ -280,22 +289,32 @@ const send = async () => {
     }
     void scrollFeedToBottom();
   } catch (error) {
-    if ((error as Error)?.name !== "AbortError") {
-      errorText.value = formatError(error);
-    }
+    if (chatRunId !== myRun || signal.aborted || (error as Error)?.name === "AbortError") return;
+    errorText.value = formatError(error);
   } finally {
-    loading.value = false;
-    controller = null;
-    emitActivity();
+    if (controller === myController) {
+      loading.value = false;
+      controller = null;
+      emitActivity();
+    }
   }
 };
 
 const stop = () => {
-  controller?.abort();
+  chatRunId += 1;
+  const active = controller;
+  controller = null;
+  loading.value = false;
+  active?.abort();
+  emitActivity();
 };
 
 const resetConversation = () => {
-  controller?.abort();
+  chatRunId += 1;
+  const active = controller;
+  controller = null;
+  loading.value = false;
+  active?.abort();
   if (sessionId.value) {
     void deleteChatSession(sessionId.value);
     sessionId.value = null;
@@ -307,6 +326,11 @@ const resetConversation = () => {
   emitActivity();
   void focusComposer();
 };
+
+onUnmounted(() => {
+  controller?.abort();
+  controller = null;
+});
 
 const pickStarter = (promptText: string) => {
   draftInput.value = promptText;

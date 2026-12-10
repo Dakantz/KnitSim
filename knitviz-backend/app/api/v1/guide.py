@@ -7,7 +7,13 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
-from app.api.v1.deps import AppContainer, enforce_rate_limit, get_container
+from app.api.v1.deps import (
+    AppContainer,
+    ClientDisconnectedError,
+    enforce_rate_limit,
+    get_container,
+    run_until_disconnected,
+)
 from app.security.guardrails import (
     MAX_GUIDE_BYTES,
     MAX_GUIDE_CHARS,
@@ -69,8 +75,10 @@ async def polish_knitting_guide(
         )
 
     try:
-        text = await polish_guide(container.llm, title, guide, body.language)
+        text = await run_until_disconnected(request, polish_guide(container.llm, title, guide, body.language))
         return {"text": text}
+    except ClientDisconnectedError:
+        raise HTTPException(status_code=499, detail="Client closed request")
     except LlmNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except UpstreamLlmError as exc:

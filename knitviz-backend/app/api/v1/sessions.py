@@ -8,7 +8,13 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.api.v1.deps import AppContainer, enforce_rate_limit, get_container
+from app.api.v1.deps import (
+    AppContainer,
+    ClientDisconnectedError,
+    enforce_rate_limit,
+    get_container,
+    run_until_disconnected,
+)
 from app.domain.knitting.schema import KnittingPattern
 from app.security.guardrails import (
     MAX_CONTEXT_CHARS,
@@ -172,11 +178,32 @@ async def chat_turn(
         if body.context_text is not None:
             record.context_text = body.context_text.replace("\x00", "")[:MAX_CONTEXT_CHARS]
 
+        # Snapshot mutable session state so an abort (Stop/disconnect) or upstream 502
+        # never leaves half-completed turns or orphaned tool messages in history.
+        prev_messages = list(record.messages)
+        prev_pattern = record.pattern
+        prev_uv_paint = dict(record.uv_paint)
+        prev_view = record.active_view
+
         try:
-            payload = await run_agent_turn(container.llm, record, message)
+            payload = await run_until_disconnected(request, run_agent_turn(container.llm, record, message))
+        except ClientDisconnectedError:
+            record.messages[:] = prev_messages
+            record.pattern = prev_pattern
+            record.uv_paint = prev_uv_paint
+            record.active_view = prev_view
+            raise HTTPException(status_code=499, detail="Client closed request")
         except LlmNotConfiguredError as exc:
+            record.messages[:] = prev_messages
+            record.pattern = prev_pattern
+            record.uv_paint = prev_uv_paint
+            record.active_view = prev_view
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except UpstreamLlmError as exc:
+            record.messages[:] = prev_messages
+            record.pattern = prev_pattern
+            record.uv_paint = prev_uv_paint
+            record.active_view = prev_view
             raise HTTPException(status_code=502, detail="AI service temporarily unavailable") from exc
 
         record.turn_count += 1

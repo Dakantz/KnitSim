@@ -162,6 +162,43 @@ class ApiV1Tests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual((await client.get("/api/v1/jobs/nonexistent")).status_code, 404)
 
+    async def test_failed_turn_rolls_back_session_messages_cleanly(self) -> None:
+        calls = {"n": 0}
+
+        def flaky_upstream(_request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(500, text="upstream failed mid-turn")
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "Recovered cleanly."}, "finish_reason": "stop"}]},
+            )
+
+        ep = EndpointConfig(
+            index="0",
+            prefix="local",
+            display_name="local",
+            chat_url="http://127.0.0.1:8080/v1/chat/completions",
+            models_url="http://127.0.0.1:8080/v1/models",
+            api_key="",
+        )
+        t = ResolvedTarget(endpoint=ep, model="qwen3", reasoning_effort="")
+        app = create_app(
+            Settings(endpoints=(ep,), feature_targets={"extract": [t], "agent": [t], "polish": [t]}),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(flaky_upstream)),
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8090") as client:
+            sid = (await client.post("/api/v1/sessions", json={})).json()["session_id"]
+            r_fail = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "aborted prompt"})
+            self.assertEqual(r_fail.status_code, 502)
+            rec = await app.state.container.sessions.get(sid)
+            self.assertEqual(rec.messages, [])
+            self.assertEqual(rec.turn_count, 0)
+
+            r_ok = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "fresh prompt"})
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json()["reply"], "Recovered cleanly.")
+
 
 if __name__ == "__main__":
     unittest.main()
