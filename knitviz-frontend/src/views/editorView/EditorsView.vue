@@ -2,8 +2,9 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { useEventListener, useMediaQuery, useStorage } from "@vueuse/core";
-import { Axis3d, Focus, Globe, Grid2x2, Printer, Redo2, RotateCcw, SlidersHorizontal, Undo2, UserRound, Wrench, X } from "@lucide/vue";
+import { Axis3d, Focus, Globe, Grid2x2, Printer, Redo2, RotateCcw, SlidersHorizontal, Sparkles, Undo2, UserRound, Wrench, X } from "@lucide/vue";
 import { PatternViz3D, PatternViz3DEvents } from "@/knitgraph/3d/viz";
+import AiAssistantDrawer from "@/components/editor/AiAssistantDrawer.vue";
 import CodeEditor from "@/components/editor/CodeEditor.vue";
 import ExportGuideModal from "@/components/editor/ExportGuideModal.vue";
 import GridEditor from "@/components/editor/GridEditor.vue";
@@ -24,11 +25,12 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { UI_CONFIG } from "@/constants/ui";
 import { samples } from "@/blocks/samples";
 import { eachBlock } from "@/blocks/workspaceJson";
+import type { VisualsPatch } from "@/knitting/llmPattern";
 import { rowCounts } from "@/knitting/rowCounts";
 import { useI18n } from "@/i18n";
 import { useGlobalEditorStore, type LinkViewId } from "@/stores/globalEditorStore";
@@ -50,7 +52,11 @@ const visualSettings = useStorage("knitsim.visualSettings.v1", {
 });
 const showBust = useStorage("knitsim.showBust", false);
 const showGizmos = useStorage("knitsim.showGizmos", true);
+const aiOpen = ref(false);
+const aiImportSignal = ref(0);
+const aiActivity = reactive({ busy: false, unread: false });
 const exportOpen = ref(false);
+const IMPORT_WRITTEN_VALUE = "__import_written__";
 const workspaceHost = ref<HTMLDivElement | null>(null);
 const linkOverlayRef = ref<{ refresh: () => void } | null>(null);
 const patternEditorRef = ref<{ getBlockRect: (blockId: string) => DOMRect | null; revealSelection: () => void } | null>(null);
@@ -106,6 +112,39 @@ useEventListener(window, "keydown", (event: KeyboardEvent) => {
     visualEditorRef.value?.undo(true);
   }
 });
+
+const focusView = (view: string, row?: number) => {
+  if (view === "pattern" || view === "blocks" || view === "code" || view === "chart") {
+    editorTab.value = view;
+  }
+  if (row && row >= 1) {
+    const stitchIds = store.index.rows[row] ?? [];
+    if (stitchIds.length > 0) {
+      store.select({
+        source: view === "chart" || view === "preview" ? view : (editorTab.value as LinkViewId),
+        blockId: store.index.blockOf(stitchIds[0]),
+        stitchIds,
+        label: `Row ${row}`,
+      });
+    }
+  }
+  refreshLinks();
+};
+
+const controlSimulation = (action: "start" | "stop") => {
+  if (action === "start" && !preview.isRunning && !simulationDisabled.value) toggleSimulation();
+  else if (action === "stop" && preview.isRunning) toggleSimulation();
+};
+
+const applyVisualsPatch = (patch: VisualsPatch) => {
+  if (patch.show_links !== undefined) showLinks.value = patch.show_links;
+  if (patch.show_uv === true) editorTab.value = "chart";
+  if (patch.show_nodes !== undefined) visualSettings.value.showNodes = patch.show_nodes;
+  if (patch.show_forces !== undefined) visualSettings.value.showForces = patch.show_forces;
+  if (patch.show_edges !== undefined) visualSettings.value.showEdges = patch.show_edges;
+  if (patch.show_normals !== undefined) visualSettings.value.showNormals = patch.show_normals;
+  refreshLinks();
+};
 
 const showBlock = async (id: string) => {
   store.ui.selectedBlockId = null;
@@ -185,6 +224,11 @@ const toggleSimulation = () => {
 
 const onSamplePicked = (name: unknown) => {
   if (typeof name !== "string") return;
+  if (name === IMPORT_WRITTEN_VALUE) {
+    aiOpen.value = true;
+    aiImportSignal.value += 1;
+    return;
+  }
   if (store.matchingSample !== null) return store.loadSample(name);
   pendingSample.value = name;
   sampleDialogOpen.value = true;
@@ -275,6 +319,10 @@ watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
         </SelectTrigger>
         <SelectContent>
           <SelectItem v-for="name in sampleNames" :key="name" :value="name">{{ name }}</SelectItem>
+          <SelectSeparator />
+          <SelectItem :value="IMPORT_WRITTEN_VALUE" class="font-medium text-amber-700">
+            {{ t("header.importWritten") }}
+          </SelectItem>
         </SelectContent>
       </Select>
       <div class="flex shrink-0 items-center gap-1">
@@ -285,6 +333,24 @@ watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
         <Button variant="outline" size="sm" class="gap-1.5 px-2 sm:px-3" :title="t('header.export')" @click="exportOpen = true">
           <Printer class="size-4" />
           <span class="hidden sm:inline">{{ t("header.export") }}</span>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          class="relative gap-1.5 px-2 sm:px-3"
+          :class="aiOpen ? 'bg-accent text-accent-foreground' : ''"
+          :title="t('header.useAi')"
+          :aria-expanded="aiOpen"
+          @click="aiOpen = !aiOpen"
+        >
+          <Sparkles class="size-4 text-amber-600" />
+          <span class="hidden sm:inline">{{ t("header.useAi") }}</span>
+          <span
+            v-if="aiActivity.busy || aiActivity.unread"
+            class="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-amber-500"
+            :class="aiActivity.busy ? 'animate-pulse motion-reduce:animate-none' : ''"
+            aria-hidden="true"
+          />
         </Button>
         <Button variant="outline" size="sm" class="gap-1 px-2 text-xs uppercase" :title="t('header.language')" @click="toggleLocale">
           <Globe class="size-3.5" />
@@ -501,6 +567,18 @@ watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
       :visible-views="visibleViews"
       :resolve-anchor="resolveLinkAnchor"
       :enabled="showLinks"
+    />
+    <AiAssistantDrawer
+      :open="aiOpen"
+      :import-signal="aiImportSignal"
+      @close="aiOpen = false"
+      @focus-view="focusView"
+      @undo="visualEditorRef?.undo(false)"
+      @redo="visualEditorRef?.undo(true)"
+      @control-simulation="controlSimulation"
+      @set-visuals="applyVisualsPatch"
+      @open-export="exportOpen = true"
+      @activity-change="(s) => { aiActivity.busy = s.busy; aiActivity.unread = s.unread; }"
     />
     </div>
 

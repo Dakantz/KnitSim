@@ -282,6 +282,7 @@ export const openPrintableGuide = (options: {
   iframe.style.height = "0";
   iframe.style.border = "0";
   iframe.setAttribute("aria-hidden", "true");
+  iframe.setAttribute("sandbox", "allow-modals allow-same-origin");
 
   const previousTitle = document.title;
   let cleaned = false;

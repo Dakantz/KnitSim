@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useEventListener } from "@vueuse/core";
-import { Check, Copy, Download, Printer, X } from "@lucide/vue";
+import { Check, Copy, Download, Loader2, Printer, RotateCcw, Sparkles, X } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
 import { buildPatternGuide, openPrintableGuide, renderGuideHtml } from "@/knitting/exportGuide";
+import { BACKEND_URL, BackendApiError, fetchBackendHealth, polishPatternGuide } from "@/services/backendApi";
 import { useGlobalEditorStore } from "@/stores/globalEditorStore";
 
 const props = defineProps<{
@@ -18,6 +19,10 @@ const store = useGlobalEditorStore();
 const { locale, t } = useI18n();
 const previewDataUrl = ref<string | null>(null);
 const uvSvgMarkup = ref<string | null>(null);
+const polishAvailable = ref(Boolean(BACKEND_URL));
+const polishedText = ref<string | null>(null);
+const polishing = ref(false);
+const polishError = ref("");
 const copied = ref(false);
 
 const title = computed(() => store.matchingSample ?? t("export.customTitle"));
@@ -28,7 +33,13 @@ const guideText = computed(() =>
     locale.value,
   ),
 );
-const renderedGuideHtml = computed(() => renderGuideHtml(guideText.value));
+const activeGuideText = computed(() => polishedText.value ?? guideText.value);
+const renderedGuideHtml = computed(() => renderGuideHtml(activeGuideText.value));
+
+watch(locale, () => {
+  polishedText.value = null;
+  polishError.value = "";
+});
 
 watch(
   () => props.open,
@@ -36,20 +47,52 @@ watch(
     if (!isOpen) return;
     previewDataUrl.value = props.capturePreview();
     uvSvgMarkup.value = props.captureUvSvg();
+    polishedText.value = null;
+    polishError.value = "";
     copied.value = false;
+    if (BACKEND_URL) {
+      void fetchBackendHealth()
+        .then((health) => {
+          polishAvailable.value = Boolean(health.features?.polish);
+        })
+        .catch(() => {
+          polishAvailable.value = false;
+        });
+    }
   },
 );
 
+const polishWithAi = async () => {
+  if (polishing.value) return;
+  polishError.value = "";
+  polishing.value = true;
+  try {
+    polishedText.value = await polishPatternGuide(title.value, guideText.value, locale.value);
+  } catch (error) {
+    if (error instanceof BackendApiError && error.code === "rate_limited") {
+      polishError.value = error.retryAfterSeconds > 0
+        ? t("ai.errRateLimitedWait", { seconds: error.retryAfterSeconds })
+        : t("ai.errRateLimited");
+    } else if (error instanceof BackendApiError && error.code === "offline") {
+      polishError.value = t("ai.errOffline");
+    } else {
+      polishError.value = error instanceof Error ? error.message : t("ai.errGeneric");
+    }
+  } finally {
+    polishing.value = false;
+  }
+};
+
 const copyText = async () => {
   try {
-    await navigator.clipboard.writeText(`${title.value}\n\n${guideText.value}`);
+    await navigator.clipboard.writeText(`${title.value}\n\n${activeGuideText.value}`);
     copied.value = true;
     window.setTimeout(() => (copied.value = false), 1500);
   } catch {}
 };
 
 const downloadText = () => {
-  const blob = new Blob([`# ${title.value}\n\n${guideText.value}\n`], { type: "text/markdown;charset=utf-8" });
+  const blob = new Blob([`# ${title.value}\n\n${activeGuideText.value}\n`], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -61,7 +104,7 @@ const downloadText = () => {
 const printPdf = () => {
   openPrintableGuide({
     title: title.value,
-    guideText: guideText.value,
+    guideText: activeGuideText.value,
     previewDataUrl: previewDataUrl.value,
     uvSvgMarkup: uvSvgMarkup.value,
     locale: locale.value,
@@ -104,10 +147,43 @@ useEventListener(window, "keydown", (event: KeyboardEvent) => {
         </div>
 
         <div class="flex flex-col gap-2">
-          <div class="flex items-center gap-2">
-            <span class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{{ t("export.instructions") }}</span>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{{ t("export.instructions") }}</span>
+              <span
+                v-if="polishedText"
+                class="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-900"
+              >{{ t("export.aiPolished") }}</span>
+            </div>
+            <div v-if="polishAvailable || polishedText" class="flex flex-wrap items-center gap-1.5">
+              <Button
+                v-if="polishedText"
+                size="xs"
+                variant="ghost"
+                class="h-7 gap-1 px-2 text-[11px]"
+                @click="polishedText = null"
+              >
+                <RotateCcw class="size-3" />
+                {{ t("export.useExact") }}
+              </Button>
+              <Button
+                v-if="polishAvailable"
+                size="xs"
+                variant="outline"
+                class="h-7 gap-1 px-2.5 text-[11px]"
+                :disabled="polishing"
+                @click="polishWithAi"
+              >
+                <Loader2 v-if="polishing" class="size-3 animate-spin motion-reduce:animate-none" />
+                <Sparkles v-else class="size-3 text-amber-600" />
+                {{ polishing ? t("export.polishing") : t("export.polish") }}
+              </Button>
+            </div>
           </div>
-          <div class="guide-preview guide-content max-h-80 overflow-y-auto rounded-lg border bg-white p-4 text-[13px] shadow-2xs" v-html="renderedGuideHtml" />
+          <div v-if="polishError" role="alert" class="rounded-md border border-red-300 bg-red-50 px-2.5 py-1.5 text-red-900">
+            {{ polishError }}
+          </div>
+          <div class="guide-preview guide-content max-h-80 overflow-y-auto overscroll-contain rounded-lg border bg-white p-4 text-[13px] shadow-2xs" v-html="renderedGuideHtml" />
         </div>
       </div>
 
