@@ -206,21 +206,86 @@ class ResolvedTarget:
         return f"{base}/{self.reasoning_effort}" if self.reasoning_effort else base
 
 
+def match_model_id(requested: str, available: Iterable[str]) -> Optional[str]:
+    """Match a configured model name against an endpoint's `/models` IDs.
+
+    Supports `auto` (first chat-capable model), exact match, leading-slash-insensitive
+    match (e.g. `gguf/Qwen3.8-27B-Q4_0.gguf` -> `/gguf/Qwen3.8-27B-Q4_0.gguf`), and
+    unambiguous `short_model_label` match.
+    """
+    candidates = [m.strip() for m in available if isinstance(m, str) and m.strip()]
+    if not candidates:
+        return None
+
+    wanted = requested.strip()
+    if not wanted:
+        return None
+    if wanted.lower() == "auto":
+        for mid in candidates:
+            if is_chat_model(mid):
+                return mid
+        return candidates[0]
+
+    for mid in candidates:
+        if mid == wanted:
+            return mid
+
+    wanted_no_slash = wanted.lstrip("/")
+    for mid in candidates:
+        if mid.lstrip("/") == wanted_no_slash:
+            return mid
+
+    wanted_lower = wanted_no_slash.lower()
+    for mid in candidates:
+        if mid.lstrip("/").lower() == wanted_lower:
+            return mid
+
+    wanted_short = short_model_label(wanted).lower()
+    short_matches = [mid for mid in candidates if short_model_label(mid).lower() == wanted_short]
+    if len(short_matches) == 1:
+        return short_matches[0]
+
+    return None
+
+
 def parse_model_spec(raw: str) -> ModelSpec:
-    """Parse `<prefix>/<model>` or `<prefix>/<model>/<effort>` safely (preserving `/` inside model IDs)."""
+    """Parse `<prefix>/<model>[/<effort>]` or `<prefix>:<model>[@<effort>]`.
+
+    Preserves internal `/` (e.g. `remote/gguf/Qwen3.8-27B-Q4_0.gguf` or `local/Qwen/Qwen3-8B/high`)
+    and Ollama-style `:tag` suffixes (e.g. `local/qwen3:32b`).
+    """
     cleaned = raw.strip()
-    if not cleaned or "/" not in cleaned:
-        raise ValueError(f"Invalid model spec {raw!r}: expected '<prefix>/<model>' or '<prefix>/<model>/<effort>'")
-    prefix_raw, rest = cleaned.split("/", 1)
+    if not cleaned:
+        raise ValueError(f"Invalid model spec {raw!r}: expected '<prefix>/<model>' or '<prefix>:<model>'")
+
+    slash_idx = cleaned.find("/")
+    colon_idx = cleaned.find(":")
+    if slash_idx == -1 and colon_idx == -1:
+        raise ValueError(f"Invalid model spec {raw!r}: expected '<prefix>/<model>' or '<prefix>:<model>'")
+
+    # Use ':' as the prefix separator only when it appears before any '/'.
+    if colon_idx != -1 and (slash_idx == -1 or colon_idx < slash_idx):
+        prefix_raw, rest = cleaned.split(":", 1)
+    else:
+        prefix_raw, rest = cleaned.split("/", 1)
+
     prefix = prefix_raw.strip().lower()
     rest = rest.strip()
     if not prefix or not rest:
         raise ValueError(f"Invalid model spec {raw!r}: both endpoint prefix and model name are required")
 
     effort = ""
+    effort_parsed = False
     model = rest
-    if "/" in rest:
-        maybe_model, maybe_effort = rest.rsplit("/", 1)
+    if "@" in rest:
+        maybe_model, maybe_effort = rest.rsplit("@", 1)
+        effort_candidate = maybe_effort.strip().lower()
+        if effort_candidate in EFFORT_VALUES and maybe_model.strip():
+            model = maybe_model.strip()
+            effort = "" if effort_candidate == "default" else effort_candidate
+            effort_parsed = True
+    if not effort_parsed and "/" in model:
+        maybe_model, maybe_effort = model.rsplit("/", 1)
         effort_candidate = maybe_effort.strip().lower()
         if effort_candidate in EFFORT_VALUES and maybe_model.strip():
             model = maybe_model.strip()
@@ -248,8 +313,8 @@ def load_endpoints(*, env: Optional[Mapping[str, str]] = None) -> list[EndpointC
         if not chat_url.lower().startswith(("http://", "https://")):
             raise ValueError(f"KNITSIM_ENDPOINT_{idx}_API must use http:// or https://")
         display_name = source.get(f"{env_prefix}NAME", "").strip() or str(idx)
-        if "/" in display_name:
-            raise ValueError(f"KNITSIM_ENDPOINT_{idx}_NAME ({display_name!r}) must not contain '/'")
+        if "/" in display_name or ":" in display_name:
+            raise ValueError(f"KNITSIM_ENDPOINT_{idx}_NAME ({display_name!r}) must not contain '/' or ':'")
         prefix = display_name.lower()
         if prefix in seen_prefixes:
             raise ValueError(f"Duplicate endpoint prefix {display_name!r} at KNITSIM_ENDPOINT_{idx}_NAME")

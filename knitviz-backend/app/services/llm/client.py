@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional, Union
 
 import httpx
 
-from app.config import ResolvedTarget, Settings
+from app.config import ResolvedTarget, Settings, match_model_id
 from app.security.guardrails import redact_sensitive
 
 log = logging.getLogger("knitsim.llm.client")
@@ -36,6 +36,7 @@ class LlmClient:
     ) -> None:
         self._http = http_client
         self._get_settings: Callable[[], Settings] = settings if callable(settings) else (lambda: settings)
+        self._resolved_models: dict[tuple[str, str], str] = {}
 
     @property
     def settings(self) -> Settings:
@@ -47,10 +48,64 @@ class LlmClient:
     def _headers(self, target: ResolvedTarget) -> dict[str, str]:
         return {"Authorization": f"Bearer {target.endpoint.api_key}"} if target.endpoint.api_key else {}
 
+    async def _fetch_available_models(self, target: ResolvedTarget) -> list[str]:
+        if not target.endpoint.models_url:
+            return []
+        cfg = self.settings
+        timeout = httpx.Timeout(min(cfg.upstream_timeout_s, 15.0), connect=cfg.connect_timeout_s)
+        try:
+            response = await self._http.get(
+                target.endpoint.models_url,
+                headers=self._headers(target),
+                timeout=timeout,
+            )
+        except httpx.HTTPError as exc:
+            log.warning(
+                "Failed to fetch /models on endpoint=%s: %s",
+                target.endpoint.prefix,
+                redact_sensitive(str(exc), self._secrets()),
+            )
+            return []
+        if not (200 <= response.status_code < 300):
+            return []
+        try:
+            data = response.json()
+        except Exception:
+            return []
+        raw_items = data.get("data", data) if isinstance(data, dict) else data
+        if not isinstance(raw_items, list):
+            return []
+        models: list[str] = []
+        for item in raw_items:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                models.append(item["id"].strip())
+            elif isinstance(item, str) and item.strip():
+                models.append(item.strip())
+        return models
+
+    async def _resolve_model_id(self, target: ResolvedTarget, *, force_lookup: bool = False) -> str:
+        cache_key = (target.endpoint.models_url, target.model)
+        if not force_lookup and cache_key in self._resolved_models:
+            return self._resolved_models[cache_key]
+
+        is_auto = target.model.strip().lower() == "auto"
+        if not is_auto and not force_lookup:
+            return target.model
+
+        available = await self._fetch_available_models(target)
+        matched = match_model_id(target.model, available)
+        if matched:
+            self._resolved_models[cache_key] = matched
+            return matched
+        if is_auto:
+            raise UpstreamLlmError("Upstream returned no available chat models")
+        return target.model
+
     async def _post_target(self, target: ResolvedTarget, body: dict[str, Any]) -> dict[str, Any]:
         cfg = self.settings
         timeout = httpx.Timeout(cfg.upstream_timeout_s, connect=cfg.connect_timeout_s)
-        payload = {**body, "model": target.model}
+        model_id = await self._resolve_model_id(target)
+        payload = {**body, "model": model_id}
         if target.reasoning_effort:
             payload["reasoning_effort"] = target.reasoning_effort
 
@@ -83,13 +138,34 @@ class LlmClient:
                 timeout=timeout,
             )
 
+        # If a strict OpenAI-compatible server rejects the model ID (e.g. expects a leading '/'
+        # like `/gguf/Qwen3.8-27B-Q4_0.gguf` when configured as `gguf/Qwen3.8-27B-Q4_0.gguf`),
+        # resolve the canonical ID from `/models` once, cache it, and retry.
+        if response.status_code in (400, 404) and target.model.strip().lower() != "auto":
+            resolved = await self._resolve_model_id(target, force_lookup=True)
+            if resolved != model_id:
+                log.info(
+                    "Resolved model %r -> %r on endpoint=%s",
+                    model_id,
+                    resolved,
+                    target.endpoint.prefix,
+                )
+                model_id = resolved
+                payload = {**payload, "model": model_id}
+                response = await self._http.post(
+                    target.endpoint.chat_url,
+                    json=payload,
+                    headers=self._headers(target),
+                    timeout=timeout,
+                )
+
         if not (200 <= response.status_code < 300):
             snippet = redact_sensitive(response.text[:300], self._secrets())
             log.error(
                 "Upstream HTTP %s on endpoint=%s model=%s: %s",
                 response.status_code,
                 target.endpoint.prefix,
-                target.model,
+                model_id,
                 snippet,
             )
             raise UpstreamLlmError(f"Upstream LLM returned HTTP {response.status_code}")

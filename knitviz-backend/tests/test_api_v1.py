@@ -246,6 +246,88 @@ class ApiV1Tests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r2.status_code, 200)
                     self.assertEqual(seen_models, ["qwen4-35b-worker", "bonsai2.5-27b-worker"])
 
+    async def test_leading_slash_model_id_resolves_via_models_endpoint_and_caches(self) -> None:
+        requests_seen: list[tuple[str, str]] = []
+
+        def strict_upstream(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/models"):
+                requests_seen.append(("GET", request.url.path))
+                return httpx.Response(200, json={"data": [{"id": "/gguf/Qwen3.8-27B-Q4_0.gguf"}]})
+            body = json.loads(request.content)
+            requests_seen.append(("POST", body["model"]))
+            if body["model"] != "/gguf/Qwen3.8-27B-Q4_0.gguf":
+                return httpx.Response(404, json={"error": {"message": "model not found"}})
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}]},
+            )
+
+        ep = EndpointConfig(
+            index="1",
+            prefix="remote",
+            display_name="remote",
+            chat_url="http://llm.example/api/v1/chat/completions",
+            models_url="http://llm.example/api/v1/models",
+            api_key="tok",
+        )
+        target = ResolvedTarget(endpoint=ep, model="gguf/Qwen3.8-27B-Q4_0.gguf", reasoning_effort="")
+        app = create_app(
+            Settings(endpoints=(ep,), feature_targets={"extract": [target], "agent": [target], "polish": [target]}),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(strict_upstream)),
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8090") as client:
+            sid = (await client.post("/api/v1/sessions", json={})).json()["session_id"]
+            r1 = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "first"})
+            self.assertEqual(r1.status_code, 200)
+            r2 = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "second"})
+            self.assertEqual(r2.status_code, 200)
+
+        self.assertEqual(
+            requests_seen,
+            [
+                ("POST", "gguf/Qwen3.8-27B-Q4_0.gguf"),
+                ("GET", "/api/v1/models"),
+                ("POST", "/gguf/Qwen3.8-27B-Q4_0.gguf"),
+                ("POST", "/gguf/Qwen3.8-27B-Q4_0.gguf"),
+            ],
+        )
+
+    async def test_auto_model_resolves_first_chat_model_from_models_endpoint(self) -> None:
+        seen_models: list[str] = []
+
+        def auto_upstream(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/models"):
+                return httpx.Response(
+                    200,
+                    json={"data": [{"id": "text-embedding-3-small"}, {"id": "/gguf/Qwen3.8-27B-Q4_0.gguf"}]},
+                )
+            body = json.loads(request.content)
+            seen_models.append(body["model"])
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]},
+            )
+
+        ep = EndpointConfig(
+            index="1",
+            prefix="remote",
+            display_name="remote",
+            chat_url="http://llm.example/api/v1/chat/completions",
+            models_url="http://llm.example/api/v1/models",
+            api_key="tok",
+        )
+        target = ResolvedTarget(endpoint=ep, model="auto", reasoning_effort="")
+        app = create_app(
+            Settings(endpoints=(ep,), feature_targets={"extract": [target], "agent": [target], "polish": [target]}),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(auto_upstream)),
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8090") as client:
+            sid = (await client.post("/api/v1/sessions", json={})).json()["session_id"]
+            r = await client.post(f"/api/v1/sessions/{sid}/chat", json={"message": "hello"})
+            self.assertEqual(r.status_code, 200)
+
+        self.assertEqual(seen_models, ["/gguf/Qwen3.8-27B-Q4_0.gguf"])
+
 
 if __name__ == "__main__":
     unittest.main()

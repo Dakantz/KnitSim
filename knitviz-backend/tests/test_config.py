@@ -51,10 +51,44 @@ class ConfigTests(unittest.TestCase):
             config.parse_model_spec("remote//gguf/model-q4.gguf/none"),
             config.ModelSpec(prefix="remote", model="/gguf/model-q4.gguf", reasoning_effort="none"),
         )
+        self.assertEqual(
+            config.parse_model_spec("remote/gguf/Qwen3.8-27B-Q4_0.gguf"),
+            config.ModelSpec(prefix="remote", model="gguf/Qwen3.8-27B-Q4_0.gguf", reasoning_effort=""),
+        )
+        self.assertEqual(
+            config.parse_model_spec("remote/gguf/Qwen3.8-27B-Q4_0.gguf@low"),
+            config.ModelSpec(prefix="remote", model="gguf/Qwen3.8-27B-Q4_0.gguf", reasoning_effort="low"),
+        )
+        self.assertEqual(
+            config.parse_model_spec("remote:/gguf/Qwen3.8-27B-Q4_0.gguf@none"),
+            config.ModelSpec(prefix="remote", model="/gguf/Qwen3.8-27B-Q4_0.gguf", reasoning_effort="none"),
+        )
+        self.assertEqual(
+            config.parse_model_spec("local/qwen3:32b/none"),
+            config.ModelSpec(prefix="local", model="qwen3:32b", reasoning_effort="none"),
+        )
         with self.assertRaises(ValueError):
             config.parse_model_spec("missing-prefix")
         with self.assertRaises(ValueError):
             config.parse_model_spec("/no-prefix")
+        with self.assertRaises(ValueError):
+            config.parse_model_spec(":no-prefix")
+
+    def test_match_model_id_handles_leading_slash_short_label_and_auto(self) -> None:
+        available = ["text-embedding-3-small", "/gguf/Qwen3.8-27B-Q4_0.gguf"]
+        self.assertEqual(
+            config.match_model_id("gguf/Qwen3.8-27B-Q4_0.gguf", available),
+            "/gguf/Qwen3.8-27B-Q4_0.gguf",
+        )
+        self.assertEqual(
+            config.match_model_id("Qwen3.8-27B-Q4_0", available),
+            "/gguf/Qwen3.8-27B-Q4_0.gguf",
+        )
+        self.assertEqual(
+            config.match_model_id("auto", available),
+            "/gguf/Qwen3.8-27B-Q4_0.gguf",
+        )
+        self.assertIsNone(config.match_model_id("nonexistent", available))
 
     def test_numbered_endpoints_sort_numerically_and_resolve_features(self) -> None:
         env = {
