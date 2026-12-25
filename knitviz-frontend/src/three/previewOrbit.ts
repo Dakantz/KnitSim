@@ -28,7 +28,7 @@ export class PreviewOrbit {
     options: PreviewOrbitOptions = {},
   ) {
     this.controls = new OrbitControls(camera, element);
-    this.controls.enablePan = false;
+    this.controls.enablePan = true;
     this.controls.enableDamping = false;
     this.controls.minPolarAngle = 0;
     this.controls.maxPolarAngle = Math.PI;
@@ -96,16 +96,13 @@ export class PreviewOrbit {
     this.controls.update();
   }
 
-  panScreen(horizontal: number, vertical: number) {
-    const distance = this.camera.position.distanceTo(this.controls.target);
-    const viewHeight = 2 * distance * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
-    const step = viewHeight * 0.08;
-    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
-    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
-    const shift = right.multiplyScalar(horizontal * step * this.camera.aspect)
-      .add(up.multiplyScalar(vertical * step));
-    this.camera.position.add(shift);
-    this.controls.target.add(shift);
+  orbit(horizontal: number, vertical: number) {
+    const offset = this.camera.position.clone().sub(this.target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
+    const step = Math.PI / 8;
+    spherical.theta += horizontal * step;
+    spherical.phi = THREE.MathUtils.clamp(spherical.phi - vertical * step, 0, Math.PI);
+    this.camera.position.copy(this.target).add(offset.setFromSpherical(spherical.makeSafe()));
     this.controls.update();
   }
 

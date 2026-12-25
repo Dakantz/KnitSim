@@ -219,7 +219,7 @@ const resetSelectedTransform = () => {
 };
 
 const panPreview = (horizontal: number, vertical: number) => {
-  sharedStage?.controls.panScreen(horizontal, vertical);
+  sharedStage?.controls.orbit(horizontal, vertical);
   notifyViewportChange();
 };
 
