@@ -404,6 +404,7 @@ const createSharedStage = (): VizRendererStage | null => {
         applyPreviewEnvironment(scene, camera.position.distanceTo(orbitRef.target));
       }
       renderer.render(scene, camera);
+      if (viz.value?.highlighted_node) viz.value.updateLabels();
       emit("viewport-change");
     },
   });
@@ -424,6 +425,7 @@ const createSharedStage = (): VizRendererStage | null => {
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
       renderer.render(scene, camera);
+      if (viz.value?.highlighted_node) viz.value.updateLabels();
     },
     render() {
       renderer.render(scene, camera);

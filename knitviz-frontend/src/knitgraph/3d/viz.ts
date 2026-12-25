@@ -64,7 +64,6 @@ export class PatternViz3D {
   highlighted_node: KnitNode3D = null;
   highlighted_ids: number[] = [];
   hovered_ids: number[] = [];
-  changed_highlighted_node = false;
   show_normals = false;
   show_edges = false;
   show_forces = false;
@@ -637,60 +636,50 @@ export class PatternViz3D {
     for (const listener of this.eventListeners.render) {
       listener(this.highlighted_node);
     }
-    let row_nodes: KnitNode3D[] = [];
-    let positions: Record<number, THREE.Vector2Like> = {};
-    if (this.highlighted_node && this.show_labels) {
-      row_nodes = this.graph.row(this.highlighted_node).round;
-      const canvasBounds = this.renderer.domElement.getBoundingClientRect();
-      const hostBounds = this.three_div.getBoundingClientRect();
-      for (let i = 0; i < row_nodes.length; i++) {
-        let node = row_nodes[i];
-        //node.highlightPreRender(this, node.id == this.highlighted_node.id ? 0xff00ff : 0x00ffff);
-        const worldPosition = this.contentRoot.localToWorld(node.position.clone());
-        const vector = worldPosition.project(this.camera);
-        const x = canvasBounds.left - hostBounds.left + (vector.x * 0.5 + 0.5) * canvasBounds.width;
-        const y = canvasBounds.top - hostBounds.top + (vector.y * -0.5 + 0.5) * canvasBounds.height;
-        positions[node.id] = {
-          x: x,
-          y: y,
-        };
-      }
+    this.renderer.render(this.scene, this.camera);
+    this.updateLabels();
+  }
 
+  updateLabels() {
+    const selected = this.highlighted_node;
+    const labels: { node: KnitNode3D; x: number; y: number; width: number }[] = [];
+    const height = 34;
+    if (selected && this.show_labels) {
+      const row = this.graph.row(selected).round;
+      const canvas = this.renderer.domElement.getBoundingClientRect();
+      const host = this.three_div.getBoundingClientRect();
+
+      for (const node of [selected, ...row]) {
+        const p = node.position.clone().applyMatrix4(this.contentRoot.matrixWorld).project(this.camera);
+        if (Math.abs(p.x) > 1 || Math.abs(p.y) > 1 || Math.abs(p.z) > 1) continue;
+        const width = 8 + 9 * (1 + Math.max(String(node.row_number).length, String(node.col_number).length));
+        const x = THREE.MathUtils.clamp((p.x + 1) * canvas.width / 2 - width / 2, 0, canvas.width - width);
+        const y = THREE.MathUtils.clamp((1 - p.y) * canvas.height / 2 - height - 3, 0, canvas.height - height);
+        if (labels.some(l => x < l.x + l.width + 4 && l.x < x + width + 4 && Math.abs(y - l.y) < height + 4)) continue;
+        labels.push({ node, x, y, width });
+      }
+      for (const label of labels) {
+        label.x += canvas.left - host.left;
+        label.y += canvas.top - host.top;
+      }
     }
 
     d3.select(this.three_div)
       .selectAll(".overlay-text")
-      .data(row_nodes)
+      .data(labels)
       .join("div")
       .attr("class", "overlay-text")
       .style("position", "absolute")
       .style("color", "darkred")
       .style("pointer-events", "none")
       .style("font-size", "15px")
-      .style("z-index", "1000")
-      .style("left", (d) => {
-        let pos = positions[d.id];
-        if (pos) {
-          return `${pos.x}px`;
-        }
-        return "0px";
-      })
-      .style("top", (d) => {
-        let pos = positions[d.id];
-        if (pos) {
-          return `${pos.y}px`;
-        }
-        return "0px";
-      })
-      .html((d) => {
-        return `R${d.row_number}<br>C${d.col_number}`;
-      })
-      .each((d, i, g) => {
-        d.row_number_text = g[i] as HTMLElement;
-      });
-
-    this.changed_highlighted_node = false;
-    this.renderer.render(this.scene, this.camera);
+      .style("line-height", "17px")
+      .style("text-align", "center")
+      .style("z-index", "2")
+      .style("width", d => `${d.width}px`)
+      .style("left", d => `${d.x}px`)
+      .style("top", d => `${d.y}px`)
+      .html(d => `R${d.node.row_number}<br>C${d.node.col_number}`);
   }
 
   setShowNodeLabels(enabled: boolean) {
@@ -701,9 +690,6 @@ export class PatternViz3D {
   highlightNode(node: KnitNode3D | null) {
     if (!this.inst_nodemesh) {
       return;
-    }
-    if (node?.id != this.highlighted_node?.id) {
-      this.changed_highlighted_node = true;
     }
     if (this.highlighted_node) {
       const previous = this.highlighted_node;

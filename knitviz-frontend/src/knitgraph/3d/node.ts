@@ -28,7 +28,6 @@ export class KnitNode3D extends KnitNode {
   force_helper: THREE.ArrowHelper;
   outgoing_helpers: THREE.ArrowHelper[] = [];
 
-  row_number_text: HTMLElement = null;
   line_number_element: HTMLElement = null;
   constructor(node: KnitNode, position: THREE.Vector3) {
     super(node.type, node.yarnSpec, node.start_of_row, node.side, node.id);
@@ -45,28 +44,6 @@ export class KnitNode3D extends KnitNode {
     if (this.force_helper) this.force_helper.visible = viz.show_forces;
     for (let helper of this.outgoing_helpers) {
       helper.visible = viz.show_edges;
-    }
-    if (viz.changed_highlighted_node) {
-      // this.node_sphere_mesh.material = viz.pool.sphere_material[this.side];
-      // if (this.row_number_text) {
-      //     viz.three_div.removeChild(this.row_number_text)
-      //     this.row_number_text = null
-      // }
-    }
-    if (this.row_number_text) {
-      const canvasBounds = viz.renderer.domElement.getBoundingClientRect();
-      const hostBounds = viz.three_div.getBoundingClientRect();
-      const worldPosition = viz.contentRoot.localToWorld(this.position.clone());
-      const vector = worldPosition.project(viz.camera);
-      if (vector.x > 1 || vector.x < -1 || vector.y > 1 || vector.y < -1) {
-        this.row_number_text.style.visibility = "hidden";
-        return;
-      }
-      this.row_number_text.style.visibility = "visible";
-      const x = canvasBounds.left - hostBounds.left + (vector.x * 0.5 + 0.5) * canvasBounds.width;
-      const y = canvasBounds.top - hostBounds.top + (vector.y * -0.5 + 0.5) * canvasBounds.height;
-      this.row_number_text.style.left = `${x}px`;
-      this.row_number_text.style.top = `${y}px`;
     }
   }
   highlightPreRender(viz: PatternViz3D, color: number) {
