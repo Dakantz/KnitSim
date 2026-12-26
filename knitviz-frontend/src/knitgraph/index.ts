@@ -66,6 +66,7 @@ export class KnitNode {
   ) {
     this.yarnSpec = yarnSpec;
     this.type = type;
+    this.yarn_over = type === KnitNodeType.YARN_OVER;
     this.id = id ?? KnitNode.idCounter++;
     this.start_of_row = start_row;
     this.side = side;
@@ -145,18 +146,10 @@ export class KnittingState {
   color(color: number | string, weight: number = 1) {
     this.current_yarn = new YarnSpec(color, weight);
   }
-  private loopAt(index: number): KnitNode | undefined {
-    if (this.needle.length === 0) {
-      return undefined;
-    }
-    return this.round_knit ? this.needle[index % this.needle.length] : this.needle[index];
-  }
-  private linkLoopsBelow(node: KnitNode, type: KnitNodeType, procedal: KnitNodeType, atRowStart: boolean) {
-    const yarnOver = procedal == KnitNodeType.YARN_OVER && !atRowStart;
-    const linked = yarnOver ? LOOPS_WORKED[KnitNodeType.YARN_OVER] : LOOPS_WORKED[type];
-    const roundUsedUp = this.round_knit && this.needlePointer >= this.needle.length;
-    for (let offset = 0; offset < linked && !roundUsedUp; offset++) {
-      const loop = this.loopAt(this.needlePointer + offset);
+  private linkLoopsBelow(node: KnitNode) {
+    const linked = LOOPS_WORKED[node.type];
+    for (let offset = 0; offset < linked; offset++) {
+      const loop = this.needle[this.needlePointer + offset];
       if (loop) {
         this.add_edge(new KnitEdge(loop.id, node.id, KnitEdgeDirection.COLUMN, this.side));
       }
@@ -181,31 +174,26 @@ export class KnittingState {
   knit(n: number, type = KnitNodeType.KNIT, procedal = KnitNodeType.KNIT, lean: KnitLean = null) {
     type = (type as string).toUpperCase() as KnitNodeType;
     procedal = (procedal as string).toUpperCase() as KnitNodeType;
+    if (procedal === KnitNodeType.YARN_OVER) type = procedal;
     for (let i = 0; i < n; i++) {
       if (++this.stitchCount > MAX_STITCHES) {
         throw new Error(`Too many stitches (max ${MAX_STITCHES})`);
       }
-      let node = new KnitNode(type, this.current_yarn, false, this.side);
+      const node = new KnitNode(type, this.current_yarn, !this.previous_node, this.side);
       node.blockId = this.blockId;
       node.iterations = [...this.passes];
       node.row_number = this.row_number;
       node.col_number = this.col_number;
       node.lean = lean;
       this.col_number++;
-      const atRowStart = !this.previous_node;
-      node.start_of_row = atRowStart;
       this.graph.nodes[node.id] = node;
       this.currentRow.push(node);
-      this.linkLoopsBelow(node, type, procedal, atRowStart);
+      this.linkLoopsBelow(node);
       if (this.last_end_node) {
         node.previous_node = this.last_end_node;
         this.last_end_node = null;
       }
       if (this.previous_node) {
-        if (procedal == KnitNodeType.YARN_OVER) {
-          node.type = procedal;
-          node.yarn_over = true;
-        }
         this.add_edge(new KnitEdge(this.previous_node.id, node.id, KnitEdgeDirection.ROW, this.side));
         node.previous_node = this.previous_node;
       }
@@ -215,15 +203,11 @@ export class KnittingState {
   end_row() {
     if (this.previous_node) {
       this.last_end_node = this.previous_node;
-      let start_node = this.graph.beginOfRow(this.previous_node);
-      if (start_node) {
-        if (this.round_knit) {
-          //questionable, is this edge really needed?
-          this.add_edge(new KnitEdge(this.previous_node.id, start_node.id, KnitEdgeDirection.ROW, this.side));
-        }
+      if (this.round_knit) {
+        this.add_edge(new KnitEdge(this.previous_node.id, this.currentRow[0].id, KnitEdgeDirection.ROW, this.side));
       }
     }
-    this.needle = this.round_knit ? this.currentRow : [...this.currentRow].reverse();
+    this.needle = this.round_knit ? this.currentRow : this.currentRow.reverse();
     this.currentRow = [];
     this.needlePointer = 0;
     this.row_number++;

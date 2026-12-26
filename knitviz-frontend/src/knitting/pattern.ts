@@ -667,7 +667,6 @@ const isNeutralRun = (type: string) => type === "knit_knit_color" || type === "k
 const measureChain = (first: BlockJson | undefined): { consumed: number; produced: number } => {
   let consumed = 0;
   let produced = 0;
-  let firstStitch = true;
   const walk = (head: BlockJson | undefined) => {
     for (const block of chainOf(head)) {
       if (block.type === "knit_repeat") {
@@ -676,11 +675,8 @@ const measureChain = (first: BlockJson | undefined): { consumed: number; produce
       } else if (LOOP_COST[block.type]) {
         const [c, p] = LOOP_COST[block.type];
         const count = Math.max(0, Math.floor(Number(block.fields?.STITCHES ?? 0)));
-        if (count > 0) {
-          consumed += firstStitch && block.type === "knit_yo" ? 1 + (count - 1) * c : count * c;
-          produced += count * p;
-          firstStitch = false;
-        }
+        consumed += count * c;
+        produced += count * p;
       }
     }
   };
