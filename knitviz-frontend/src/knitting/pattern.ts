@@ -1,4 +1,5 @@
 import { eachBlock, type BlockJson, type WorkspaceJson } from "@/blocks/workspaceJson";
+import type { KnitClosure } from "@/knitgraph";
 import type { GraphSnapshot } from "@/knitgraph/snapshot";
 import { CHART_BLOCK, splitPaint } from "@/knitting/chart";
 import { rowCounts, type RowCount } from "@/knitting/rowCounts";
@@ -45,6 +46,7 @@ export const DEFAULT_YARN_COLOUR = "#3366ff";
 export type KnitModeValue = "FLAT" | "ROUND";
 export type PatternChip = { block: BlockJson; weight: number; times?: number; chips?: PatternChip[] };
 export type PatternRow = {
+  markerOffset: number;
   first: string;
   last: string;
   rowId: string | null;
@@ -58,6 +60,7 @@ export type PatternRow = {
 export type PatternRepeat = { block: BlockJson; depth: number; from: number; to: number };
 export type PatternModel = {
   castOn: BlockJson | null;
+  closure: KnitClosure;
   mode: KnitModeValue;
   rows: PatternRow[];
   repeats: PatternRepeat[];
@@ -120,6 +123,7 @@ const graphRowsOf = (graph?: GraphSnapshot) => {
 export const readPattern = (workspace: WorkspaceJson, graph?: GraphSnapshot): PatternModel => {
   const pattern: PatternModel = {
     castOn: null,
+    closure: null,
     mode: "FLAT",
     rows: [],
     repeats: [],
@@ -137,6 +141,7 @@ export const readPattern = (workspace: WorkspaceJson, graph?: GraphSnapshot): Pa
     chips: PatternChip[],
     depth: number,
     parentRepeatId: string | null,
+    markerOffset = 0,
   ) => {
     const passes = [...new Set(idsOf(chips).flatMap((id) => graphRows.get(id) ?? []))].sort((a, b) => a - b);
     const rowCounted = passes.flatMap((row) => counts.filter((count) => count.row === row));
@@ -144,6 +149,7 @@ export const readPattern = (workspace: WorkspaceJson, graph?: GraphSnapshot): Pa
       first,
       last,
       rowId,
+      markerOffset,
       chips,
       depth,
       parentRepeatId,
@@ -162,7 +168,8 @@ export const readPattern = (workspace: WorkspaceJson, graph?: GraphSnapshot): Pa
     for (const block of blocks) {
       if (block.type === "knit_row") {
         closeLoose();
-        addRow(block.id!, block.id!, block.id!, chainOf(block.inputs?.DO?.block).map(readChip), depth, parentRepeatId);
+        const chips = chainOf(block.inputs?.DO?.block).map(readChip);
+        addRow(block.id!, block.id!, block.id!, chips, depth, parentRepeatId, Number(block.fields?.OFFSET ?? 0));
       } else if (block.type === "knit_repeat" && !isInlineGroup(block)) {
         closeLoose();
         const from = pattern.rows.length;
@@ -175,6 +182,8 @@ export const readPattern = (workspace: WorkspaceJson, graph?: GraphSnapshot): Pa
   };
   if (head) {
     pattern.castOn = head;
+    const closure = head.fields?.CLOSURE;
+    if (closure === "gather" || closure === "graft") pattern.closure = closure;
     pattern.mode = head.fields?.MODE === "ROUND" ? "ROUND" : "FLAT";
     walk(chainOf(head.next?.block), 0, null);
   }
@@ -345,6 +354,8 @@ const FIELD_RULES: Record<string, [owner: (type: string) => boolean, valid: (val
   STITCHES: [isRunOrCastOn, isBoundedInt(MAX_RUN_STITCHES)],
   COLOR: [isRunOrCastOn, (value) => typeof value === "string" && HEX_COLOUR.test(value)],
   MODE: [(type) => type === "knit_cast_on", (value) => value === "FLAT" || value === "ROUND"],
+  CLOSURE: [(type) => type === "knit_cast_on", (value) => value === "open" || value === "gather" || value === "graft"],
+  OFFSET: [(type) => type === "knit_row", (value) => value === 0 || isBoundedInt(MAX_RUN_STITCHES)(value)],
   TIMES: [(type) => type === "knit_repeat", isBoundedInt(MAX_REPEAT_TIMES)],
 };
 
