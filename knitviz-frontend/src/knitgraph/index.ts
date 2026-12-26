@@ -244,6 +244,12 @@ export class KnittingState {
 export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitEdge> {
   nodes: Record<number, N>;
   edges: E[];
+  private index?: {
+    source: E[];
+    length: number;
+    incident: Map<number, E[]>;
+    rows: Map<number, { round: N[]; closed: boolean }>;
+  };
   state: KnittingState;
   constructor() {
     this.nodes = [];
@@ -263,51 +269,47 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
   getEdges(): E[] {
     return this.edges;
   }
-  edgesof(node: N, direction?: KnitEdgeDirection): E[] {
-    let edges = this.edges.filter((edge) => edge.from == node.id || edge.to == node.id);
-    if (direction) {
-      return edges.filter((edge) => edge.direction == direction);
+  private adjacency() {
+    if (this.index?.source === this.edges && this.index.length === this.edges.length) return this.index;
+    const incident = new Map<number, E[]>();
+    const add = (id: number, edge: E) => {
+      const list = incident.get(id);
+      if (list) list.push(edge);
+      else incident.set(id, [edge]);
+    };
+    for (const edge of this.edges) {
+      add(edge.from, edge);
+      if (edge.to !== edge.from) add(edge.to, edge);
     }
-    return edges;
+    this.index = { source: this.edges, length: this.edges.length, incident, rows: new Map() };
+    return this.index;
+  }
+  edgesof(node: N, direction?: KnitEdgeDirection): E[] {
+    const edges = this.adjacency().incident.get(node.id) ?? [];
+    return direction ? edges.filter((edge) => edge.direction === direction) : edges.slice();
   }
   edgesOf(node: N, direction?: KnitEdgeDirection): E[] {
     return this.edgesof(node, direction);
   }
   incoming(node: N, direction?: KnitEdgeDirection): E[] {
-    let edges = this.edges.filter((edge) => edge.to == node.id);
-    if (direction) {
-      return edges.filter((edge) => edge.direction == direction);
-    }
-    return edges;
+    return (this.adjacency().incident.get(node.id) ?? []).filter(
+      (edge) => edge.to === node.id && (!direction || edge.direction === direction)
+    );
   }
   outgoing(node: N, direction?: KnitEdgeDirection): E[] {
-    let edges = this.edges.filter((edge) => edge.from == node.id);
-    if (direction) {
-      return edges.filter((edge) => edge.direction == direction);
-    }
-    return edges;
+    return (this.adjacency().incident.get(node.id) ?? []).filter(
+      (edge) => edge.from === node.id && (!direction || edge.direction === direction)
+    );
   }
 
   outgiongNode(node: N, direction?: KnitEdgeDirection): N {
-    let nodes = this.edgesof(node).map((edge) => this.nodes[edge.to]) as N[];
-    if (direction) {
-      // console.log('filtering nodes (out)', nodes, direction);
-      nodes = nodes.filter((n) =>
-        this.edges.find((e) => e.to == n.id && e.from == node.id && e.direction == direction)
-      );
-    }
+    const nodes = this.outgoing(node, direction).map((edge) => this.nodes[edge.to]);
     nodes.sort((a, b) => a.id - b.id);
     return nodes.pop() as N;
   }
 
   incomingNode(node: N, direction?: KnitEdgeDirection): N {
-    let nodes = this.edgesof(node).map((edge) => this.nodes[edge.from]) as N[];
-    if (direction) {
-      // console.log('filtering nodes (in)', nodes, direction);
-      nodes = nodes.filter((n) =>
-        this.edges.find((e) => e.from == n.id && e.to == node.id && e.direction == direction)
-      );
-    }
+    const nodes = this.incoming(node, direction).map((edge) => this.nodes[edge.from]);
     nodes.sort((a, b) => a.id - b.id);
     return nodes.pop() as N;
   }
@@ -324,11 +326,9 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
       }
       if (next) {
         nodes.push(next);
-        if (dir.in) {
-          edges.push(this.edges.filter((edge) => edge.to == current.id && edge.from == next.id));
-        } else {
-          edges.push(this.edges.filter((edge) => edge.from == current.id && edge.to == next.id));
-        }
+        const from = dir.in ? next : current;
+        const to = dir.in ? current : next;
+        edges.push(...this.outgoing(from, dir.dir).filter((edge) => edge.to === to.id));
         current = next;
       } else {
         // console.log('no next node', current, dir, nodes);
@@ -339,24 +339,24 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
   }
   neighbours(node: N): N[] {
     return this.edgesof(node)
-      .map((edge) => Object.values(this.nodes).find((n) => node.id != n.id && (n.id == edge.from || n.id == edge.to)))
-      .filter((node) => node) as N[];
+      .map((edge) => this.nodes[edge.from === node.id ? edge.to : edge.from])
+      .filter((other) => other && other.id !== node.id);
   }
   row(node: N): { round: N[]; closed: boolean } {
-    let current_node = node;
-    let forward_nodes = [node];
-    let visited = new Set([node.id]);
+    const rows = this.adjacency().rows;
+    const cached = rows.get(node.id);
+    if (cached) return cached;
+    const first = this.beginOfRow(node) ?? node;
+    let current_node = first;
+    const forward_nodes = [first];
+    const visited = new Set([first.id]);
     let closed = false;
     while (current_node) {
-      let col_edges = this.incoming(current_node, KnitEdgeDirection.COLUMN);
-      if (col_edges.some((edge) => edge.from == node.id)) {
-        break;
-      }
       let next_edge = this.outgoing(current_node, KnitEdgeDirection.ROW)[0];
       if (!next_edge) {
         break;
       }
-      if (next_edge.to == node.id) {
+      if (next_edge.to === first.id) {
         closed = true;
         break;
       }
@@ -370,12 +370,9 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
       visited.add(current_node.id);
       forward_nodes.push(current_node);
     }
-    let start_node = forward_nodes.find((node) => node.start_of_row);
-    if (start_node) {
-      let start_index = forward_nodes.indexOf(start_node);
-      forward_nodes = forward_nodes.slice(start_index).concat(forward_nodes.slice(0, start_index));
-    }
-    return { round: forward_nodes, closed };
+    const result = { round: forward_nodes, closed };
+    for (const member of forward_nodes) rows.set(member.id, result);
+    return result;
   }
   beginOfRow(node: N): N | undefined {
     let current_node = node;
@@ -383,9 +380,7 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
       if (current_node.start_of_row) {
         return current_node;
       }
-      let next_edge = this.edges.find(
-        (edges) => edges.direction == KnitEdgeDirection.ROW && edges.to == current_node.id
-      );
+      const next_edge = this.incoming(current_node, KnitEdgeDirection.ROW)[0];
       if (next_edge && next_edge.from != node.id) {
         current_node = this.nodes[next_edge.from];
       } else {
@@ -395,6 +390,7 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
   }
   execute(code: string) {
     this.state = new KnittingState(this);
+    this.index = undefined;
     this.edges = [];
     this.nodes = [];
 
