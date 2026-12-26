@@ -31,6 +31,7 @@ export type GraphEdgeSnapshot = {
 };
 
 export type GraphSnapshot = {
+  closure?: KnitGraph["closure"];
   nodes: GraphNodeSnapshot[];
   edges: GraphEdgeSnapshot[];
 };
@@ -57,11 +58,12 @@ export const graphToSnapshot = (graph: KnitGraph): GraphSnapshot => {
     direction: edge.direction,
   }));
 
-  return { nodes, edges };
+  return { nodes, edges, closure: graph.closure };
 };
 
 export const snapshotToGraph = (snapshot: GraphSnapshot): KnitGraph => {
   const graph = new KnitGraph();
+  graph.closure = snapshot.closure ?? null;
   graph.nodes = {};
   graph.edges = [];
 

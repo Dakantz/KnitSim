@@ -19,6 +19,7 @@ export const LOOPS_WORKED: Record<KnitNodeType, number> = {
   [KnitNodeType.CAST_ON]: 0,
 };
 export type KnitLean = "left" | "right" | null;
+export type KnitClosure = "gather" | "graft" | null;
 export const MAX_STITCHES = 20_000;
 export enum KnitMode {
   ROUND = "ROUND",
@@ -130,8 +131,10 @@ export class KnittingState {
     // console.log('add edge', edge);
     this.graph.edges.push(edge);
   }
-  cast_on(n: number, mode: KnitMode = KnitMode.FLAT) {
+  cast_on(n: number, mode: KnitMode = KnitMode.FLAT, closure: KnitClosure = null) {
     mode = (mode as string).toUpperCase() as KnitMode;
+    if (closure !== null && closure !== "gather" && closure !== "graft") throw new Error("Invalid end closure");
+    this.graph.closure = closure;
     this.previous_node = undefined;
     this.last_end_node = undefined;
     this.row_number = 0;
@@ -145,6 +148,12 @@ export class KnittingState {
   }
   color(color: number | string, weight: number = 1) {
     this.current_yarn = new YarnSpec(color, weight);
+  }
+  shift_marker(offset: number) {
+    if (!this.round_knit || this.currentRow.length || !Number.isInteger(offset) || offset < 0 || offset >= this.needle.length) {
+      throw new Error("Shift the marker by fewer than one full round before working the next round");
+    }
+    this.needle = this.needle.slice(offset).concat(this.needle.slice(0, offset));
   }
   private linkLoopsBelow(node: KnitNode) {
     const linked = LOOPS_WORKED[node.type];
@@ -228,6 +237,7 @@ export class KnittingState {
 export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitEdge> {
   nodes: Record<number, N>;
   edges: E[];
+  closure: KnitClosure = null;
   private index?: {
     source: E[];
     length: number;
@@ -374,6 +384,7 @@ export class KnitGraph<N extends KnitNode = KnitNode, E extends KnitEdge = KnitE
   }
   execute(code: string) {
     this.state = new KnittingState(this);
+    this.closure = null;
     this.index = undefined;
     this.edges = [];
     this.nodes = [];
