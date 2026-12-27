@@ -14,18 +14,20 @@ const stitchBlock = (type: string, label: string, count: number, colour: string)
 export const blockDefinitions = [
   {
     type: "knit_cast_on",
-    message0: "Cast on %1 stitches (%2) in %3",
+    message0: "Cast on %1 stitches (%2) in %3; finish %4",
     args0: [
       { type: "field_number", name: "STITCHES", value: 24, min: 1 },
       { type: "field_dropdown", name: "MODE", options: [["Flat", "FLAT"], ["Round", "ROUND"]] },
       { type: "field_colour", name: "COLOR", colour: "#0011ff" },
+      { type: "field_dropdown", name: "CLOSURE", options: [["Open", "open"], ["Gather", "gather"], ["Graft", "graft"]] },
     ],
     nextStatement: null,
     colour: 230,
   },
   {
     type: "knit_row",
-    message0: "Row",
+    message0: "Row (shift marker by %1)",
+    args0: [{ type: "field_number", name: "OFFSET", value: 0, min: 0, precision: 1 }],
     message1: "do %1",
     message2: "then end row",
     args1: [{ type: "input_statement", name: "DO" }],

@@ -11,10 +11,17 @@ export const registerGenerators = () => {
     message.replace(/%1/g, () => JSON.stringify(block.id));
 
   Object.assign(javascriptGenerator.forBlock, {
-    knit_cast_on: (block: Blockly.Block) =>
-      `this.color(${JSON.stringify(block.getFieldValue("COLOR"))});
-this.cast_on(${Number(block.getFieldValue("STITCHES"))}, "${block.getFieldValue("MODE") === "ROUND" ? "round" : "flat"}");\n`,
-    knit_row: (block: Blockly.Block) => `${javascriptGenerator.statementToCode(block, "DO")}this.end_row();\n`,
+    knit_cast_on: (block: Blockly.Block) => {
+      const closure = block.getFieldValue("CLOSURE");
+      const finish = closure === "open" ? "" : `, ${JSON.stringify(closure)}`;
+      return `this.color(${JSON.stringify(block.getFieldValue("COLOR"))});
+this.cast_on(${Number(block.getFieldValue("STITCHES"))}, "${block.getFieldValue("MODE") === "ROUND" ? "round" : "flat"}"${finish});\n`;
+    },
+    knit_row: (block: Blockly.Block) => {
+      const offset = Number(block.getFieldValue("OFFSET"));
+      const shift = offset ? `this.shift_marker(${offset});\n` : "";
+      return `${shift}${javascriptGenerator.statementToCode(block, "DO")}this.end_row();\n`;
+    },
     knit_repeat: (block: Blockly.Block) =>
       `this.repeat(${Number(block.getFieldValue("TIMES"))}, () => {\n${javascriptGenerator.statementToCode(block, "DO")}});\n`,
     knit_end_row: () => "this.end_row();\n",
