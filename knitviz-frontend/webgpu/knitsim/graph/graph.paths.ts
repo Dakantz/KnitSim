@@ -76,12 +76,27 @@ function setPathPointValues(path: KnitPathValue[], pointIndexes: number[], value
   return path as THREE.Vector3[];
 }
 
+function evaluatePathPoint(point: KnitPathValue) {
+  if (point instanceof THREE.Vector3) return point;
+  const result = point.position.clone();
+  const directions = [point.directionA, point.directionB, point.directionC];
+  directions.forEach((direction, index) => {
+    if (!direction) return;
+    const raw = direction instanceof THREE.Vector3;
+    const vector = raw ? direction : direction.vector;
+    const length = !raw && direction.normalize ? vector.length() : 1;
+    if (length > 0) result.addScaledVector(vector, point.coefficients[index] / length);
+  });
+  return result;
+}
+
 export class KnitPathPointBatch {
   private jobs: KnitPathPointJob[] = [];
 
   constructor(private readonly graph: KnitGraph3D) {}
 
   enqueue(path: KnitPathValue[]) {
+    if (this.graph.graph_sim.useCPU) return Promise.resolve(path.map(evaluatePathPoint));
     if (!path.some((point) => !(point instanceof THREE.Vector3))) {
       return Promise.resolve(path as THREE.Vector3[]);
     }

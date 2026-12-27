@@ -1,11 +1,11 @@
 import { KnitEdgeDirection, KnitSide } from '../../../src/knitgraph';
 import * as THREE from "three";
-import type { KnitNode3D } from "../../../src/knitgraph/3d/node";
 import type { KnitGraph3D } from "../../../src/knitgraph/3d/graph";
 
 export async function computeHeuristicLayout(graph: KnitGraph3D) {
   const nodes = Object.values(graph.nodes);
   if (nodes.length === 0) return;
+  await graph.graph_sim.prepare();
 
   const nodeIndices = new Map<number, number>();
   nodes.forEach((node, index) => nodeIndices.set(node.id, index));
@@ -14,10 +14,8 @@ export async function computeHeuristicLayout(graph: KnitGraph3D) {
   const planeNormal = up.clone().cross(right);
   const roundRadii = new Map<number, number>();
   const roundSizes = new Map<number, number>();
-  let firstRoundStart: KnitNode3D | null = null;
   let firstRoundNumber = 0;
   let lastRoundNumber = 0;
-  let firstRoundRadius = 0;
   let lastRoundSize = 0;
   let hasClosedRound = false;
 
@@ -26,14 +24,12 @@ export async function computeHeuristicLayout(graph: KnitGraph3D) {
     const row = graph.row(node);
     if (!row.closed) continue;
 
-    const radius = (row.round.length * graph.cfg.step_size_x) / Math.PI;
+    const radius = (row.round.length * graph.cfg.step_size_x) / (2 * Math.PI);
     roundRadii.set(node.row_number, radius);
     roundSizes.set(node.row_number, row.round.length);
 
     if (!hasClosedRound || node.row_number < firstRoundNumber) {
-      firstRoundStart = node;
       firstRoundNumber = node.row_number;
-      firstRoundRadius = radius;
     }
     if (!hasClosedRound || node.row_number > lastRoundNumber) {
       lastRoundNumber = node.row_number;
@@ -42,9 +38,38 @@ export async function computeHeuristicLayout(graph: KnitGraph3D) {
     hasClosedRound = true;
   }
 
-  const roundCenter = firstRoundStart
-    ? firstRoundStart.position.clone().addScaledVector(up, -firstRoundRadius)
-    : new THREE.Vector3();
+  const roundCenter = new THREE.Vector3();
+  if (graph.closure === "gather") roundRadii.set(lastRoundNumber, graph.cfg.yarn_thickness);
+
+  if (graph.graph_sim.useCPU) {
+    for (const node of nodes) {
+      const radius = roundRadii.get(node.row_number);
+      const sign = node.side === KnitSide.WRONG ? 1 : -1;
+      if (radius !== undefined) {
+        const progress = node.col_number / roundSizes.get(node.row_number)!;
+        const angle = sign * progress * 2 * Math.PI;
+        const rise = node.row_number === firstRoundNumber || node.row_number === lastRoundNumber ? 0 : progress;
+        node.position.copy(up).multiplyScalar(radius * Math.cos(angle))
+          .addScaledVector(right, radius * Math.sin(angle))
+          .addScaledVector(planeNormal, (node.row_number - firstRoundNumber + rise) * graph.cfg.step_size_y);
+        node.normal.set(Math.cos(angle), 0, -Math.sin(angle));
+      } else {
+        if (node.start_of_row && node.yarn_over && node.previous_node) {
+          node.position.copy(graph.getNode(node.previous_node.id).position).addScaledVector(planeNormal, graph.cfg.step_size_y);
+        }
+        node.normal.set(0, 0, -1);
+      }
+      for (const edge of graph.outgoing(node)) {
+        const target = graph.getNode(edge.to);
+        if (edge.direction === KnitEdgeDirection.ROW && radius === undefined) {
+          target.position.copy(node.position).addScaledVector(up, sign * graph.cfg.step_size_x);
+        } else if (edge.direction === KnitEdgeDirection.COLUMN) {
+          target.position.copy(node.position).addScaledVector(planeNormal, graph.cfg.step_size_y);
+        }
+      }
+    }
+    return;
+  }
 
   const layoutNodeData = new ArrayBuffer(nodes.length * 32);
   const layoutNodeView = new DataView(layoutNodeData);
@@ -84,7 +109,7 @@ export async function computeHeuristicLayout(graph: KnitGraph3D) {
     layoutNodeView.setFloat32(offset + 24, xOffsetModifier, true);
     layoutNodeView.setFloat32(
       offset + 28,
-      roundRadii.get(node.row_number) ?? (row.round.length * graph.cfg.step_size_x) / Math.PI,
+      roundRadii.get(node.row_number) ?? 0,
       true,
     );
   }

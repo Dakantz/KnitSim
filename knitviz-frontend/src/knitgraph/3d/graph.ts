@@ -5,6 +5,7 @@ import { KnitSim } from "../../../webgpu/knitsim/KnitSim";
 
 import * as THREE from "three";
 import { KnitNode3D } from "./node";
+import { fitSock } from "./foot";
 import * as pathCast from "./graph.path.cast";
 import * as pathTransitions from "./graph.path.transitions";
 import * as pathKnits from "./graph.path.knits";
@@ -17,8 +18,10 @@ export class KnitGraph3D extends KnitGraph<KnitNode3D, KnitEdge> {
   cfg: GraphConfig;
   round: boolean = false;
   knitpaths: Record<number, THREE.Vector3[]> = {};
-  yo_fix_map = new Map<number, number>();
-  row_length_list: number[] = [];
+  cuffRounds = 0;
+  sockScale?: THREE.Vector3;
+  footScale = 1;
+  readonly graftPairs = new Map<KnitNode3D, KnitNode3D>();
 
   constructor(graph: KnitGraph) {
     super();
@@ -36,20 +39,6 @@ export class KnitGraph3D extends KnitGraph<KnitNode3D, KnitEdge> {
 
     this.assertIntegrity();
     this.detectRound();
-    this.markDecreaseMerges();
-  }
-
-  private markDecreaseMerges() {
-    const columnTargetCount = new Map<number, number>();
-    for (const edge of this.edges) {
-      if (edge.direction !== KnitEdgeDirection.COLUMN) continue;
-      columnTargetCount.set(edge.to, (columnTargetCount.get(edge.to) ?? 0) + 1);
-    }
-    for (const edge of this.edges) {
-      if (edge.direction !== KnitEdgeDirection.COLUMN) continue;
-      const fanIn = columnTargetCount.get(edge.to) ?? 1;
-      if (fanIn > 1) this.nodes[edge.from].mergeFanIn = fanIn;
-    }
   }
 
   private detectRound() {
@@ -245,12 +234,77 @@ export class KnitGraph3D extends KnitGraph<KnitNode3D, KnitEdge> {
     return graphPaths.computeKnitPaths(this, loop_width, instancing);
   }
 
+  isRecessed(node: KnitNode3D) {
+    const turned = this.round && this.closure === "gather" && node.row_number < this.cuffRounds;
+    return (node.type === KnitNodeType.PURL) !== turned;
+  }
+
+  private shapeGatheredCrown(nodes: KnitNode3D[]) {
+    const rows = nodes.filter(n => n.start_of_row).map(n => this.row(n).round);
+    const last = rows.length - 1;
+    let base = last;
+    while (base > 0 && rows[base].length <= rows[base - 1].length) base--;
+    while (base < last && rows[base + 1].length === rows[base].length) base++;
+    if (base === last) return;
+
+    // Distribute the decreasing courses along a quarter ellipse instead of
+    // making a stepped cone from the live stitch count of each round.
+    const radius = rows[base].length * this.cfg.step_size_x / (2 * Math.PI);
+    // Row gauge measures distance along the cap, not vertical height.
+    const height = (last - base) * this.cfg.step_size_y * 2 / Math.PI;
+    for (let r = base; r <= last; r++) {
+      const angle = (r - base) / (last - base) * Math.PI / 2;
+      const width = Math.max(this.cfg.yarn_thickness, radius * Math.cos(angle));
+      for (const { position } of rows[r]) {
+        position.y = 0;
+        position.setLength(width);
+        position.y = base * this.cfg.step_size_y + height * Math.sin(angle);
+      }
+    }
+  }
+
   async computeHeuristics() {
-    let time = Date.now();
     await this.computeHeuristicLayout();
-    await this.calculateNormals();
-    await this.syncGraph();
-    console.log("Computed heuristics in", Date.now() - time);
+    if (this.round && this.closure === "gather") {
+      const nodes = this.getNodes();
+      this.shapeGatheredCrown(nodes);
+      const fold = Math.min(this.cuffRounds, Math.floor(nodes[nodes.length - 1].row_number / 2));
+      this.cuffRounds = fold;
+      for (const { position } of nodes) {
+        const height = position.y - fold * this.cfg.step_size_y;
+        if (height < 0) {
+          const spacing = this.cfg.yarn_thickness * 5 * Math.min(1, -height);
+          const scale = 1 + spacing / Math.max(this.cfg.yarn_thickness, Math.hypot(position.x, position.z));
+          position.x *= scale;
+          position.z *= scale;
+        }
+        position.y = Math.abs(height);
+      }
+    }
+    if (this.closure === "graft") {
+      const nodes = this.getNodes();
+      const end = this.row(nodes[nodes.length - 1]).round;
+      if (end.length % 2) throw new Error("Grafting requires an even number of live stitches.");
+      if (this.sockScale) {
+        const rows = nodes.filter(n => n.start_of_row).map(n => this.row(n).round);
+        this.footScale = fitSock(rows, this.sockScale, this.cfg.yarn_thickness * this.sockScale.x * 2);
+      }
+      for (let i = 0; i < end.length / 2; i++) {
+        const opposite = end[end.length - i - 1];
+        if (!this.sockScale) {
+          const x = (i - (end.length / 2 - 1) / 2) * this.cfg.step_size_x;
+          end[i].position.set(x, end[i].position.y, this.cfg.yarn_thickness);
+          opposite.position.set(x, end[i].position.y, -this.cfg.yarn_thickness);
+        }
+        this.graftPairs.set(end[i], opposite);
+        this.graftPairs.set(opposite, end[i]);
+      }
+    }
+    if (!this.graph_sim.useCPU && !this.sockScale) await this.calculateNormals();
+    for (const [node, opposite] of this.graftPairs) {
+      node.normal.subVectors(node.position, opposite.position).normalize();
+    }
+    await this.computeKnitPaths(this.cfg.loop_width);
   }
 
   async computeHeuristicLayout() {

@@ -1,83 +1,28 @@
-import { KnitEdgeDirection, KnitNodeType } from '..';
+import { KnitEdgeDirection, KnitNodeType, KnitSide } from '..';
 import * as THREE from "three";
-import { KnitNode3D } from "./node";
+import type { KnitNode3D } from "./node";
 import type { KnitGraph3D } from "./graph";
+import {
+  addKnitPathPoint,
+  resolveKnitPathPoints,
+  type KnitPathValue,
+} from "../../../webgpu/knitsim/graph/graph.paths";
 
-export function getDecreaseNode(graph: KnitGraph3D, node: KnitNode3D, is_round: boolean) {
-  const nodes = graph.getNodes();
-  if (node.id + 1 >= nodes.length) return null;
-
-  let iterNode = node;
-  let frontNode: KnitNode3D | undefined;
-  let iterDirection = 1;
-  while (!frontNode) {
-    if (iterNode.start_of_row) {
-      if (iterDirection < 0) break;
-      iterNode = graph.getNode(node.id + 1);
-      iterDirection = -1;
-      continue;
-    }
-
-    for (const edge of graph.edgesOf(iterNode)) {
-      if (edge.direction !== KnitEdgeDirection.COLUMN || edge.from !== iterNode.id) continue;
-      const candidate = graph.getNode(edge.to);
-      if (candidate.yarn_over) continue;
-      frontNode = candidate;
-    }
-
-    const nextId = iterNode.id - iterDirection;
-    if (nextId > 0 && nextId < nodes.length - 1) {
-      iterNode = graph.getNode(nextId);
-    } else {
-      break;
-    }
+export function getDecreaseNode(graph: KnitGraph3D, node: KnitNode3D, _is_round: boolean) {
+  for (const edge of graph.edgesOf(node)) {
+    if (edge.direction !== KnitEdgeDirection.COLUMN || edge.from !== node.id) continue;
+    const target = graph.getNode(edge.to);
+    if (target.type === KnitNodeType.DECREASE) return target;
   }
-
-  if (!frontNode) return null;
-  const yoFix = graph.yo_fix_map.get(iterNode.id);
-  if (!is_round && node.start_of_row && yoFix !== undefined) {
-    if (frontNode.id + yoFix + 1 < nodes.length - 1) {
-      const next = graph.getNode(frontNode.id + yoFix + 1);
-      const shifted = graph.getNode(frontNode.id + yoFix);
-      frontNode = next.row_number === shifted.row_number ? next : shifted;
-    }
-  } else if (is_round && yoFix !== undefined) {
-    const currentRowLength = graph.row_length_list[node.row_number - 1] ?? 0;
-    const frontRowLength = graph.row_length_list[frontNode.row_number - 1] ?? 0;
-    const correctedYoFix = Math.max(0, yoFix - (currentRowLength - frontRowLength));
-    if (frontNode.id + correctedYoFix < nodes.length - 1) {
-      frontNode = graph.getNode(frontNode.id + correctedYoFix);
-      let closestNode = frontNode;
-      for (let offset = -3; offset <= 3; offset++) {
-        const candidateId = frontNode.id + offset;
-        if (candidateId < 0 || candidateId >= nodes.length) continue;
-        const candidate = graph.getNode(candidateId);
-        if (candidate.yarn_over) continue;
-        if (node.knit_position.distanceTo(closestNode.knit_position) > node.knit_position.distanceTo(candidate.knit_position)) {
-          closestNode = candidate;
-        }
-      }
-      frontNode = closestNode;
-    }
-  }
-
-  return frontNode;
+  return null;
 }
 
 export function checkForIncrease(graph: KnitGraph3D, frontnext_node: KnitNode3D) {
-  const nodes = graph.getNodes();
   const result: KnitNode3D[] = [];
-  if (!frontnext_node.has_above_node) {
-    result.push(frontnext_node);
-    let node = frontnext_node;
-    while (
-      node.id + 1 < nodes.length - 1 &&
-      !graph.getNode(node.id + 1).start_of_row &&
-      graph.getNode(node.id + 1).position.y - frontnext_node.position.y < 1
-    ) {
-      node = graph.getNode(node.id + 1);
-      if (!node.has_above_node) result.push(node);
-    }
+  let node = frontnext_node;
+  while (node && !node.has_above_node && !node.yarn_over && node.row_number === frontnext_node.row_number) {
+    result.push(node);
+    node = graph.nodes[node.id + 1];
   }
   return result;
 }
@@ -94,11 +39,33 @@ export async function constructIncrease(
   const typeMod = node.type === KnitNodeType.PURL ? -1 : 1;
   if (front_nodes.length === 0) return path;
 
+  if (graph.graph_sim.useCPU) {
+    const points: KnitPathValue[] = [];
+    const width = is_round ? loop_width : -loop_width;
+    if (row_knit_pos) addKnitPathPoint(points, node.knit_position, row_knit_pos, width);
+    for (const front of front_nodes) {
+      const prev = graph.getNode(front.previous_node_id);
+      const next = graph.nodes[front.id + 1];
+      const head = front.knit_position;
+      const row = front.start_of_row && next && !next.start_of_row
+        ? next.knit_position.clone().sub(head)
+        : head.clone().sub(prev.knit_position);
+      row.normalize().multiplyScalar(is_round ? 1 : -1);
+      const column = head.clone().sub(node.knit_position).normalize();
+      addKnitPathPoint(points, head, row, loop_width, column, -0.1 * loop_width, node.normal, 0.1 * typeMod);
+      addKnitPathPoint(points, head, row, 0.7 * loop_width, column, 0.1 * loop_width, node.normal, -0.1 * typeMod);
+      addKnitPathPoint(points, head, row, -loop_width, column, 0.1 * loop_width, node.normal, -0.1 * typeMod);
+      addKnitPathPoint(points, head, row, -0.7 * loop_width, column, -0.1 * loop_width, node.normal, 0.1 * typeMod);
+      addKnitPathPoint(points, node.knit_position, row, width);
+    }
+    return resolveKnitPathPoints(graph, points);
+  }
+
   const inputData = new ArrayBuffer(front_nodes.length * 128);
   const inputView = new DataView(inputData);
   front_nodes.forEach((frontNode, index) => {
     const frontPrevNode = graph.getNode(frontNode.previous_node_id);
-    const hasNext = frontNode.id < graph.getNodes().length - 1;
+    const hasNext = !!graph.nodes[frontNode.id + 1];
     const frontNextNode = hasNext ? graph.getNode(frontNode.id + 1) : frontNode;
     const offset = index * 128;
     const vectors = [
@@ -141,106 +108,85 @@ export async function constructIncrease(
 }
 
 export function rowNeighbours(graph: KnitGraph3D, node: KnitNode3D, is_round: boolean): [KnitNode3D, KnitNode3D] {
-  const nodes = graph.getNodes();
-  let prevNode: KnitNode3D;
-  let nextNode: KnitNode3D;
-  if (is_round) {
-    prevNode = node.id === 1 ? graph.getNode(0) : graph.getNode(node.previous_node_id);
-    if (node.id < nodes.length - 1) {
-      nextNode = graph.getNode(node.id + 1);
-    } else {
-      const row = graph.row(node).round;
-      nextNode = row.find((candidate) => candidate.start_of_row) ?? prevNode;
-    }
-    return [prevNode, nextNode];
+  if (!is_round) {
+    return [graph.getNode(node.previous_node_id), graph.nodes[node.id + 1] ?? node];
   }
-
-  prevNode = node.id === 1 ? graph.getNode(0) : graph.getNode(node.previous_node_id);
-  nextNode = graph.getNode(node.id + 1);
-  return [prevNode, nextNode];
+  // A row marker can move between rounds. Numeric id + 1 is not a reliable
+  // neighbour at a seam, and an open row must not acquire a closing strand.
+  let previous = node;
+  let next = node;
+  for (const edge of graph.edgesOf(node)) {
+    if (edge.direction !== KnitEdgeDirection.ROW) continue;
+    if (edge.from === node.id) next = graph.nodes[edge.to];
+    if (edge.to === node.id) previous = graph.nodes[edge.from];
+  }
+  return [previous, next];
 }
 
-export function resolveFrontNode(graph: KnitGraph3D, node: KnitNode3D, is_round: boolean, yo_fix: number) {
-  const nodes = graph.getNodes();
-  let terminal_live = false;
-  if (node.target_node_id !== 0) {
-    return { front_node: graph.getNode(node.target_node_id), terminal_live };
-  }
-
+export function resolveFrontNode(graph: KnitGraph3D, node: KnitNode3D, is_round: boolean, _yo_fix: number) {
   let front_node: KnitNode3D | undefined;
-  let yarn_over = false;
   let nearestDistance = Infinity;
   for (const edge of graph.edgesOf(node)) {
     if (edge.direction !== KnitEdgeDirection.COLUMN || edge.from !== node.id) continue;
     const candidate = graph.getNode(edge.to);
-    const distance = node.knit_position.distanceTo(candidate.knit_position);
+    if (candidate.yarn_over) continue;
+    const distance = node.knit_position.distanceToSquared(candidate.knit_position);
     if (distance >= nearestDistance) continue;
     nearestDistance = distance;
-
-    if (edge.to + yo_fix < nodes.length - 1) {
-      const shifted = graph.getNode(edge.to + yo_fix);
-      front_node = shifted.position.distanceTo(node.knit_position) < distance ? shifted : candidate;
-    } else {
-      const lastNode = graph.getNode(nodes.length - 1);
-      front_node = lastNode.position.distanceTo(node.knit_position) < distance ? lastNode : candidate;
-    }
-    yarn_over = front_node.yarn_over;
-    node.target_node_id = front_node.id;
+    front_node = candidate;
   }
 
-  if (
-    !front_node &&
-    is_round &&
-    node.row_number === graph.getNode(nodes.length - 1).row_number &&
-    node.type !== KnitNodeType.BIND_OFF
-  ) {
-    const planeNormal = new THREE.Vector3(graph.cfg.up_vector.x, graph.cfg.up_vector.y, graph.cfg.up_vector.z)
-      .cross(new THREE.Vector3(graph.cfg.right_vector.x, graph.cfg.right_vector.y, graph.cfg.right_vector.z))
-      .normalize();
-    const rise = planeNormal.multiplyScalar(graph.cfg.step_size_y);
-    const liveNode = new KnitNode3D(node, new THREE.Vector3());
-    liveNode.position.copy(node.position).add(rise);
-    liveNode.knit_position = node.knit_position.clone().add(rise);
-    terminal_live = true;
-    return { front_node: liveNode, terminal_live };
+  node.target_node_id = front_node?.id ?? 0;
+  const terminal_live = !front_node;
+  const opposite = graph.graftPairs.get(node);
+  if (terminal_live && opposite) {
+    // Meet the opposite loop at the seam instead of extrapolating the taper.
+    const head = node.knit_position.clone().lerp(opposite.knit_position, 0.5);
+    if (graph.sockScale) head.z += graph.cfg.step_size_x / 2;
+    else head.y += graph.cfg.step_size_y / 2;
+    return { front_node: node, terminal_live, head };
   }
-
+  let head = front_node?.knit_position;
   if (!front_node) {
-    front_node = graph.getDecreaseNode(node, is_round) ?? undefined;
-    if (front_node) node.target_node_id = front_node.id;
+    // Unworked loops (including internal openings) end locally. Never borrow a
+    // neighbouring column, even when it is close in the deformed fabric.
+    const rise = new THREE.Vector3();
+    for (const edge of graph.edgesOf(node)) {
+      if (edge.direction === KnitEdgeDirection.COLUMN && edge.to === node.id) {
+        rise.add(node.position).sub(graph.nodes[edge.from].position);
+      }
+    }
+    if (rise.lengthSq() < 1e-10) rise.crossVectors(graph.cfg.up_vector, graph.cfg.right_vector);
+    rise.setLength(graph.cfg.step_size_y);
+    front_node = node;
+    head = rise.add(node.knit_position);
   }
 
-  if (front_node && (yarn_over || front_node.yarn_over)) {
-    if (front_node.id + 1 >= nodes.length) return null;
-    front_node = graph.getNode(front_node.id + 1);
-    node.target_node_id = front_node.id;
+  if (node.lean || (!terminal_live && front_node.lean)) {
+    head = head.clone();
+    const width = graph.cfg.loop_width;
+    if (node.lean) {
+      const [previous, next] = rowNeighbours(graph, node, is_round);
+      const tangent = next.position.clone().sub(previous.position);
+      if (tangent.lengthSq() < 1e-10) tangent.subVectors(next.position, node.position);
+      tangent.normalize();
+      const right = node.side === KnitSide.RIGHT ? -1 : 1;
+      head.addScaledVector(tangent, (node.lean === "right" ? right : -right) * width * 0.6);
+    }
+    if (!terminal_live && front_node.lean) {
+      // The two parent loops share an anchor, not a centreline. Reverse which
+      // one passes over the other for K2tog versus SSK, even at a round seam.
+      const first = graph.incoming(front_node, KnitEdgeDirection.COLUMN)[0];
+      const onTop = (first?.from === node.id) === (front_node.lean === "left");
+      head.addScaledVector(front_node.normal, (onTop ? 1 : -1) * graph.cfg.yarn_thickness);
+    }
   }
-
-  return front_node ? { front_node, terminal_live } : null;
+  return { front_node, terminal_live, head };
 }
 
 export function resolveIncreaseNodes(graph: KnitGraph3D, node: KnitNode3D, front_node: KnitNode3D, next_node: KnitNode3D, is_round: boolean) {
-  const nodes: KnitNode3D[] = [];
-  const count = graph.getNodes().length;
-  if (node.inc_node_ids.length === 0) {
-    if (front_node.id < count - 1) {
-      const frontnextNode = graph.getNode(front_node.id + 1);
-      if (
-        front_node.position.y - frontnextNode.position.y < 1 &&
-        ((is_round && next_node.start_of_row) || (!is_round && node.start_of_row))
-      ) {
-        const increases = graph.checkForIncrease(frontnextNode);
-        if (increases.length > 0) {
-          node.inc_node_ids.push(...increases.map((increase) => increase.id));
-        } else {
-          node.inc_node_ids.push(0);
-        }
-      }
-    }
-  } else if (node.inc_node_ids[0] !== 0) {
-    for (const id of node.inc_node_ids) {
-      if (id >= 0 && id < count) nodes.push(graph.getNode(id));
-    }
-  }
-  return nodes;
+  if (is_round ? !next_node.start_of_row : !node.start_of_row) return [];
+  const next = graph.nodes[front_node.id + 1];
+  if (!next || next.row_number !== front_node.row_number || next.yarn_over) return [];
+  return graph.checkForIncrease(next);
 }

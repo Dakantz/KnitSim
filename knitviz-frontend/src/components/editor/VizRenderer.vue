@@ -299,7 +299,7 @@ const alignHumanTargetToKnit = () => {
   }
 
   // A short, even round tube reads as a collar: lift it to the bust's neck height.
-  const rowLengths = currentViz.graph.row_length_list;
+  const rowLengths = currentViz.graph.getNodes().filter(n => n.start_of_row).map(n => currentViz.graph.row(n).round.length);
   const isShortTube =
     currentViz.graph.round &&
     rowLengths.length >= 3 &&

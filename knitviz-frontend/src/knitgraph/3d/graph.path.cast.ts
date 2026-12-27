@@ -23,36 +23,16 @@ export async function constructCastOn(
 
   const nextNode = graph.getNode(1);
   const rowPosMod = normalizeKnitPathDirection(nextNode.knit_position.clone().sub(node.knit_position));
-  let frontNode: KnitNode3D | undefined;
-
-  if (node.target_node_id === 0) {
-    let shortestDistance = Infinity;
-    for (const edge of graph.edgesOf(node)) {
-      if (edge.direction !== KnitEdgeDirection.COLUMN || edge.from !== node.id) continue;
-      const candidate = graph.getNode(edge.to);
-      if (candidate.yarn_over) continue;
-      const distance = node.knit_position.distanceTo(candidate.knit_position);
-      if (distance < shortestDistance) {
-        shortestDistance = distance;
-        frontNode = candidate;
-        node.target_node_id = candidate.id;
-      }
-    }
-  } else {
-    frontNode = graph.getNode(node.target_node_id);
-  }
-
-  if (!frontNode) return graph.constructBindOff(node, loop_width, batch);
-  frontNode.has_above_node = true;
-  const colPosMod = normalizeKnitPathDirection(frontNode.knit_position.clone().sub(node.knit_position));
+  const { head } = graph.resolveFrontNode(node, graph.round, 0);
+  const colPosMod = normalizeKnitPathDirection(head.clone().sub(node.knit_position));
   const nextVector = nextNode.knit_position.clone().sub(node.knit_position);
 
   addKnitPathPoint(path, node.knit_position, nextVector, instancing ? 0.85 : 0.55);
   addKnitPathPoint(path, node.knit_position, rowPosMod, -0.05);
-  addKnitPathPoint(path, frontNode.knit_position, rowPosMod, -loop_width, colPosMod, -0.1, node.normal, 0.1);
-  addKnitPathPoint(path, frontNode.knit_position, rowPosMod, -0.7 * loop_width, colPosMod, 0.1, node.normal, -0.1);
-  addKnitPathPoint(path, frontNode.knit_position, rowPosMod, 0.7 * loop_width, colPosMod, 0.1, node.normal, -0.1);
-  addKnitPathPoint(path, frontNode.knit_position, rowPosMod, loop_width, colPosMod, -0.1, node.normal, 0.1);
+  addKnitPathPoint(path, head, rowPosMod, -loop_width, colPosMod, -0.1, node.normal, 0.1);
+  addKnitPathPoint(path, head, rowPosMod, -0.7 * loop_width, colPosMod, 0.1, node.normal, -0.1);
+  addKnitPathPoint(path, head, rowPosMod, 0.7 * loop_width, colPosMod, 0.1, node.normal, -0.1);
+  addKnitPathPoint(path, head, rowPosMod, loop_width, colPosMod, -0.1, node.normal, 0.1);
   addKnitPathPoint(path, node.knit_position, rowPosMod, 0.075, colPosMod, 0.05);
   addKnitPathPoint(path, node.knit_position, rowPosMod, loop_width * 0.8, colPosMod, 0.15, node.normal, 0.05);
   addKnitPathPoint(path, node.knit_position, colPosMod, 0.1, node.normal, 0.1);
@@ -62,9 +42,10 @@ export async function constructCastOn(
   addKnitPathPoint(path, node.knit_position, rowPosMod, loop_width * 0.5, colPosMod, 0.1, node.normal, 0.05);
   addKnitPathPoint(path, node.knit_position, nextVector, 0.5, colPosMod, -0.1, node.normal, 0.05);
 
-  for (let index = 1; index < nodes.length; index++) {
+  // Instanced neighbours already own their loops and move independently.
+  for (let index = 1; !instancing && index < nodes.length; index++) {
     const castOnNode = nodes[index];
-    if (castOnNode.has_above_node) break;
+    if (castOnNode.row_number !== node.row_number || castOnNode.has_above_node) break;
     const previousNode = index === 1 ? node : nodes[index - 1];
     const castOnRowMod = normalizeKnitPathDirection(castOnNode.knit_position.clone().sub(previousNode.knit_position));
     addKnitPathPoint(path, castOnNode.knit_position, castOnNode.normal, -0.05);
@@ -89,7 +70,6 @@ export async function constructCastOn(
 
 export async function constructBindOff(graph: KnitGraph3D, node: KnitNode3D, loop_width = 0.2, batch?: KnitPathPointBatch) {
   const path: KnitPathValue[] = [];
-  const nodes = graph.getNodes();
 
   if (node.mode === KnitMode.ROUND) {
     const currentRow = graph.row(node);
@@ -146,7 +126,7 @@ export async function constructBindOff(graph: KnitGraph3D, node: KnitNode3D, loo
 
   let nextNode: KnitNode3D;
   let rowPosMod: THREE.Vector3;
-  if (node.id < nodes.length - 1) {
+  if (graph.nodes[node.id + 1] && !(graph.round && graph.nodes[node.id + 1].start_of_row)) {
     nextNode = graph.getNode(node.id + 1);
     rowPosMod = nextNode.knit_position.clone().sub(node.knit_position);
   } else {

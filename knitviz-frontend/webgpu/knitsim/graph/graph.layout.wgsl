@@ -22,35 +22,13 @@ fn computeHeuristicLayout(@builtin(global_invocation_id) invocation: vec3<u32>) 
       if (hasStartNode && layoutNode.nodeIndex < layoutNode.rowSize) {
         let progress = f32(layoutNode.nodeIndex) / f32(layoutNode.rowSize);
         let angle = layoutNode.xOffsetModifier * progress * 6.28318530718;
-        var radius = layoutNode.radius;
-        let shapedCrown = layoutParameters.flattenRoundTop == 0u &&
-          layoutParameters.lastRoundSize <= 4u &&
-          layoutParameters.previousRoundSize > layoutParameters.lastRoundSize;
-        let gatherCrown = shapedCrown && layoutNode.rowNumber == layoutParameters.lastRoundNumber;
-        let approachCrown = shapedCrown &&
-          layoutNode.rowNumber + 1 == layoutParameters.lastRoundNumber &&
-          layoutNode.rowSize <= 6u;
-
-        if (gatherCrown) {
-          radius = max(layoutParameters.stepSizeX * 0.9, radius * 0.7);
-        } else if (approachCrown) {
-          radius *= 0.95;
-        }
-
+        let radius = layoutNode.radius;
         let x = radius * cos(angle);
         let y = radius * sin(angle);
         let courseIndex = layoutNode.rowNumber - layoutParameters.firstRoundNumber;
         let levelGridTop = layoutParameters.flattenRoundTop != 0u &&
           layoutNode.rowNumber == layoutParameters.lastRoundNumber;
-        var height = 0.0;
-        if (courseIndex > 0) {
-          let baseCourse = f32(courseIndex - 1);
-          if (gatherCrown || levelGridTop) {
-            height = baseCourse * layoutParameters.stepSizeY;
-          } else {
-            height = (baseCourse + progress) * layoutParameters.stepSizeY;
-          }
-        }
+        let height = (f32(courseIndex) + select(progress, 0.0, levelGridTop || courseIndex == 0)) * layoutParameters.stepSizeY;
 
         position = layoutParameters.roundCenter.xyz +
           layoutParameters.up.xyz * x +

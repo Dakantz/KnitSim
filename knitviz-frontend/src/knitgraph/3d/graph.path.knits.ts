@@ -18,8 +18,8 @@ export async function getInstanceTransforms(graph: KnitGraph3D, node: KnitNode3D
   const resolved = graph.resolveFrontNode(node, is_round, yo_fix);
   if (!resolved) return transform_arr;
 
-  const { front_node, terminal_live } = resolved;
-  const col_pos_mod = front_node.knit_position.clone().sub(node.knit_position);
+  const { front_node, terminal_live, head } = resolved;
+  const col_pos_mod = head.clone().sub(node.knit_position);
   const row_knit_pos = next_node.knit_position.clone().sub(node.knit_position);
   let inc_nodes: KnitNode3D[] = [];
   let aux_path: THREE.Vector3[] = [];
@@ -33,7 +33,7 @@ export async function getInstanceTransforms(graph: KnitGraph3D, node: KnitNode3D
 
   transform_arr.push(
     node.knit_position.clone(),
-    front_node.knit_position.clone(),
+    head.clone(),
     row_pos_mod,
     col_pos_mod,
     row_knit_pos.clone(),
@@ -65,8 +65,8 @@ export async function getExtendedKnits(graph: KnitGraph3D, node: KnitNode3D, is_
 
   const resolved = graph.resolveFrontNode(node, is_round, yo_fix);
   if (!resolved) return resolveKnitPathPoints(graph, path);
-  const { front_node, terminal_live } = resolved;
-  const col_pos_mod = front_node.knit_position.clone().sub(node.knit_position);
+  const { front_node, terminal_live, head } = resolved;
+  const col_pos_mod = head.clone().sub(node.knit_position);
   let inc_nodes: KnitNode3D[] = [];
   let aux_path: THREE.Vector3[] = [];
   if (!terminal_live) {
@@ -77,7 +77,7 @@ export async function getExtendedKnits(graph: KnitGraph3D, node: KnitNode3D, is_
 
   const frontprev_node = graph.getNode(front_node.previous_node_id);
   let corrected_row_mod: THREE.Vector3;
-  if (front_node.id < graph.getNodes().length - 1) {
+  if (graph.nodes[front_node.id + 1]) {
     const frontnext_node = graph.getNode(front_node.id + 1);
     if (frontnext_node.start_of_row) {
       corrected_row_mod = front_node.knit_position.clone().sub(frontprev_node.knit_position);
@@ -109,10 +109,12 @@ export async function getExtendedKnits(graph: KnitGraph3D, node: KnitNode3D, is_
     addKnitPathPoint(path, node.knit_position, correctedRowDirection, 0.3 * loop_width, node.normal, 0.1 * type_mod);
   }
 
-  addKnitPathPoint(path, front_node.knit_position, correctedRowDirection, loop_width, col_pos_mod, -0.1, node.normal, 0.1 * type_mod);
-  addKnitPathPoint(path, front_node.knit_position, correctedRowDirection, 0.7 * loop_width, col_pos_mod, 0.1, node.normal, -0.1 * type_mod);
-  addKnitPathPoint(path, front_node.knit_position, correctedRowDirection, -0.7 * loop_width, col_pos_mod, 0.1, node.normal, -0.1 * type_mod);
-  addKnitPathPoint(path, front_node.knit_position, correctedRowDirection, -loop_width, col_pos_mod, -0.1, node.normal, 0.1 * type_mod);
+  const width = node.yarn_over ? loop_width * 1.4 : loop_width;
+  const depth = Math.max(graph.cfg.yarn_thickness, 0.35 * loop_width) * type_mod;
+  addKnitPathPoint(path, head, correctedRowDirection, width, col_pos_mod, -0.1, node.normal, depth);
+  addKnitPathPoint(path, head, correctedRowDirection, 0.7 * width, col_pos_mod, 0.1, node.normal, -depth);
+  addKnitPathPoint(path, head, correctedRowDirection, -0.7 * width, col_pos_mod, 0.1, node.normal, -depth);
+  addKnitPathPoint(path, head, correctedRowDirection, -width, col_pos_mod, -0.1, node.normal, depth);
 
   if (inc_nodes.length > 0 && is_round) {
     addKnitPathPoint(path, node.knit_position, correctedRowDirection, 0.3 * loop_width, node.normal, 0.1 * type_mod);

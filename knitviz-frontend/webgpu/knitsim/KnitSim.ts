@@ -33,6 +33,8 @@ export class KnitSim {
   private cycleTime = 0;
   private restPositions: Map<number, THREE.Vector3> | null = null;
 
+  useCPU = false;
+
   constructor(private readonly graph: KnitGraph3D) {}
 
   async step(time: number) {
@@ -85,6 +87,10 @@ export class KnitSim {
     }
 
     return accumulatedMovement;
+  }
+
+  async prepare() {
+    if (!this.device && !this.useCPU) await this.initialize();
   }
 
   async computeHeuristicLayout(layoutNodeData: ArrayBuffer, layoutParameters: ArrayBuffer) {
@@ -241,7 +247,9 @@ export class KnitSim {
   private async initialize() {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) {
-      throw new Error("WebGPU is not available in this browser.");
+      this.useCPU = true;
+      console.info("No WebGPU adapter; using CPU layout with WebGL rendering.");
+      return;
     }
     this.device = await adapter.requestDevice();
     this.nodeOrder = Object.values(this.graph.nodes).map((node) => node.id);
