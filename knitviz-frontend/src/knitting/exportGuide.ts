@@ -94,12 +94,22 @@ export const buildPatternGuide = (
       : `Cast on ${castOn} stitches (${modeLabel}${colour ? `, ${copy.yarn} ${colour}` : ""}).`;
   const lines: string[] = [castOnLine, ""];
   pattern.rows.forEach((row, index) => {
+    if (row.markerOffset) {
+      lines.push(locale === "de"
+        ? `Rundenbeginn um ${row.markerOffset} M nach vorne versetzen.`
+        : `Move the round marker forward by ${row.markerOffset} sts.`);
+    }
     const label = rowLabel(row, index, pattern.mode, locale);
     const body = row.chips.map((c) => formatChip(c, locale)).join(", ") || "—";
     const count = row.counts[row.counts.length - 1]?.count;
     const suffix = count !== undefined ? ` [${count} ${copy.sts}]` : "";
     lines.push(`${label}: ${body}.${suffix}`);
   });
+  if (pattern.closure === "gather") {
+    lines.push(locale === "de" ? "Faden durch die restlichen Maschen ziehen und festziehen." : "Thread yarn through the remaining stitches and pull tight.");
+  } else if (pattern.closure === "graft") {
+    lines.push(locale === "de" ? "Restliche Maschen im Maschenstich verbinden." : "Graft the remaining stitches together.");
+  }
   return lines.join("\n");
 };
 
