@@ -1,4 +1,5 @@
 import type { BlockJson, WorkspaceJson } from "@/blocks/workspaceJson";
+import type { KnitClosure } from "@/knitgraph";
 import type { GraphSnapshot } from "@/knitgraph/snapshot";
 import { buildKnitting } from "@/knitting/build";
 import {
@@ -38,17 +39,19 @@ export type LlmStitchStep =
   | { kind: "repeat"; times: number; steps: LlmLeafStep[] };
 
 export type LlmRowDef = {
+  offset?: number;
   steps: LlmStitchStep[];
 };
 
 export type LlmSection =
-  | { kind: "row"; steps: LlmStitchStep[] }
+  | ({ kind: "row" } & LlmRowDef)
   | { kind: "repeat_rows"; times: number; rows: LlmRowDef[] };
 
 export type LlmPattern = {
   name?: string;
   cast_on: number;
   mode: KnitModeValue;
+  closure?: KnitClosure;
   color?: string;
   sections: LlmSection[];
 };
@@ -146,7 +149,8 @@ const parseStep = (raw: unknown, fallbackColour: string): { step: LlmStitchStep;
   return { step: { kind: "stitch", ...parsed.leaf }, block: parsed.block };
 };
 
-const parseRow = (rawSteps: unknown, fallbackColour: string): { steps: LlmStitchStep[]; block: BlockJson } | { error: string } => {
+const parseRow = (rawSteps: unknown, fallbackColour: string, rawOffset: unknown = 0): { row: LlmRowDef; block: BlockJson } | { error: string } => {
+  if (!isIntIn(rawOffset, 0, MAX_RUN_STITCHES)) return { error: "Invalid round marker offset" };
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) return { error: "Each row needs at least one stitch step" };
   const steps: LlmStitchStep[] = [];
   const blocks: BlockJson[] = [];
@@ -157,8 +161,13 @@ const parseRow = (rawSteps: unknown, fallbackColour: string): { steps: LlmStitch
     blocks.push(parsed.block);
   }
   return {
-    steps,
-    block: { type: "knit_row", id: crypto.randomUUID(), inputs: { DO: { block: chain(blocks) } } },
+    row: { steps, ...(rawOffset && { offset: rawOffset }) },
+    block: {
+      type: "knit_row",
+      id: crypto.randomUUID(),
+      ...(rawOffset && { fields: { OFFSET: rawOffset } }),
+      inputs: { DO: { block: chain(blocks) } },
+    },
   };
 };
 
@@ -183,6 +192,8 @@ export const compileLlmPattern = (input: unknown): { workspace: WorkspaceJson; p
   if (!isObj(raw)) return { error: "Pattern JSON must be an object" };
   if (!isIntIn(raw.cast_on, 1, MAX_RUN_STITCHES)) return { error: `Invalid cast_on: ${String(raw.cast_on)}` };
   if (raw.mode !== "FLAT" && raw.mode !== "ROUND") return { error: `Invalid mode: ${String(raw.mode)}` };
+  const closure = raw.closure === "gather" || raw.closure === "graft" ? raw.closure : null;
+  if (raw.closure != null && !closure) return { error: "Invalid end closure" };
   if (!Array.isArray(raw.sections) || raw.sections.length === 0 || raw.sections.length > 200) {
     return { error: "Pattern must contain between 1 and 200 sections" };
   }
@@ -200,9 +211,9 @@ export const compileLlmPattern = (input: unknown): { workspace: WorkspaceJson; p
       const rowBlocks: BlockJson[] = [];
       for (const row of section.rows) {
         if (!isObj(row)) return { error: "Row definition must be an object" };
-        const parsed = parseRow(row.steps, baseColour);
+        const parsed = parseRow(row.steps, baseColour, row.offset);
         if ("error" in parsed) return parsed;
-        rows.push({ steps: parsed.steps });
+        rows.push(parsed.row);
         rowBlocks.push(parsed.block);
       }
       sections.push({ kind: "repeat_rows", times: section.times, rows });
@@ -213,9 +224,9 @@ export const compileLlmPattern = (input: unknown): { workspace: WorkspaceJson; p
         inputs: { DO: { block: chain(rowBlocks) } },
       });
     } else if (section.kind === "row") {
-      const parsed = parseRow(section.steps, baseColour);
+      const parsed = parseRow(section.steps, baseColour, section.offset);
       if ("error" in parsed) return parsed;
-      sections.push({ kind: "row", steps: parsed.steps });
+      sections.push({ kind: "row", ...parsed.row });
       bodyBlocks.push(parsed.block);
     } else {
       return { error: `Unknown section kind: ${String(section.kind)}` };
@@ -227,7 +238,7 @@ export const compileLlmPattern = (input: unknown): { workspace: WorkspaceJson; p
     id: crypto.randomUUID(),
     x: 22,
     y: 24,
-    fields: { STITCHES: raw.cast_on, MODE: raw.mode, COLOR: baseColour },
+    fields: { STITCHES: raw.cast_on, MODE: raw.mode, COLOR: baseColour, ...(closure && { CLOSURE: closure }) },
     next: { block: chain(bodyBlocks) },
   };
 
@@ -236,6 +247,7 @@ export const compileLlmPattern = (input: unknown): { workspace: WorkspaceJson; p
       ...(typeof raw.name === "string" && raw.name.trim() ? { name: raw.name.trim() } : {}),
       cast_on: raw.cast_on,
       mode: raw.mode,
+      ...(closure && { closure }),
       color: baseColour,
       sections,
     },

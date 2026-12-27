@@ -68,9 +68,9 @@ export const workspaceToDraft = (workspace: WorkspaceJson): LlmPattern | null =>
         else steps.push({ kind: "stitch", stitch, count: 1, ...(stepColour ? { color: stepColour } : {}) });
       }
     }
-    if (steps.length > 0) sections.push({ kind: "row", steps });
+    if (steps.length > 0) sections.push({ kind: "row", steps, ...(row.markerOffset && { offset: row.markerOffset }) });
   }
   if (sections.length === 0) return null;
 
-  return { cast_on: castOnCount, mode: parsed.mode, color: baseColour, sections };
+  return { cast_on: castOnCount, mode: parsed.mode, color: baseColour, sections, ...(parsed.closure && { closure: parsed.closure }) };
 };
