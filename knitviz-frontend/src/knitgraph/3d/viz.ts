@@ -122,17 +122,6 @@ export class PatternViz3D {
     return accumulated_movement;
   }
   private initGraph() {
-    const rowSizes = new Map<number, number>();
-    for (const node of Object.values(this.graph.nodes)) {
-      rowSizes.set(node.row_number, (rowSizes.get(node.row_number) ?? 0) + 1);
-    }
-    const rowNumbers = [...rowSizes.keys()].sort((a, b) => a - b);
-    const lastRowNumber = rowNumbers[rowNumbers.length - 1];
-    const previousRowNumber = rowNumbers[rowNumbers.length - 2];
-    const lastRoundSize = rowSizes.get(lastRowNumber) ?? 0;
-    const previousRoundSize = rowSizes.get(previousRowNumber) ?? lastRoundSize;
-    const hasShapedCrown = this.graph.round && lastRoundSize <= 4 && previousRoundSize > lastRoundSize;
-
     this.graph.initGraph({
       step_size_x: this.knit_dimensions.step_size_x,
       step_size_y: this.knit_dimensions.step_size_y,
@@ -143,7 +132,7 @@ export class PatternViz3D {
       loop_width: this.knit_dimensions.loop_width,
       up_vector: { x: 1, y: 0, z: 0 },
       right_vector: { x: 0, y: 0, z: this.graph.round ? -1 : 1 },
-      flatten_round_top: this.graph.round && !hasShapedCrown,
+      flatten_round_top: this.graph.round,
     });
   }
   private initPool() {
@@ -157,7 +146,7 @@ export class PatternViz3D {
   }
 
   private createYarnMaterial(color: number | string): THREE.Material {
-    return new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide });
+    return new THREE.MeshStandardMaterial({ color, roughness: 0.9, side: THREE.DoubleSide });
   }
 
   private constructTemplateKnit(loop_width: number): Array<THREE.Vector3> {
@@ -181,7 +170,7 @@ export class PatternViz3D {
   private initInstancedMeshes() {
 
     // init instanced node sphere mesh
-    const sphereGeometry = new THREE.SphereGeometry(0.1);
+    const sphereGeometry = new THREE.SphereGeometry(0.1, 8, 6);
     // let sphereMaterial = this.pool.sphere_material[KnitSide.RIGHT];
     let sphereMaterial = new THREE.MeshBasicMaterial({
         color: 0xffffff,
@@ -200,7 +189,7 @@ export class PatternViz3D {
 
     const tube_geometry = new THREE.TubeGeometry(
         curve_tube,
-        tube_path_arr.length * 8,
+        4,
         1 * this.knit_dimensions.yarn_thickness,
         6,
         false,
@@ -216,7 +205,7 @@ export class PatternViz3D {
 
     const stitch_geometry = new THREE.TubeGeometry(
         curve_stitch,
-        knit_path_arr.length * 8,
+        knit_path_arr.length * 3,
         1 * this.knit_dimensions.yarn_thickness,
         6,
         false,
@@ -230,56 +219,12 @@ export class PatternViz3D {
 
   }
 
-  private stabilizeTerminalRoundTransform(node: KnitNode3D, transformArray: THREE.Vector3[]) {
-    if (!this.graph.round || node.type === KnitNodeType.BIND_OFF || transformArray.length < 5) return;
-
-    const hasColumnAbove = this.graph.edges.some(
-      (edge) => edge.direction === KnitEdgeDirection.COLUMN && edge.from === node.id,
-    );
-    if (hasColumnAbove) return;
-
-    const row = Object.values(this.graph.nodes)
-      .filter((candidate) => candidate.row_number === node.row_number)
-      .sort((a, b) => a.col_number - b.col_number);
-    if (row.length < 2) return;
-
-    const index = row.findIndex((candidate) => candidate.id === node.id);
-    if (index < 0) return;
-    const previous = row[(index + row.length - 1) % row.length];
-    const next = row[(index + 1) % row.length];
-
-    const rowDirection = node.start_of_row
-      ? next.position.clone().sub(node.position)
-      : next.position.clone().sub(previous.position);
-    const yarnDirection = next.position.clone().sub(node.position);
-    if (rowDirection.lengthSq() > 1e-10) transformArray[2] = rowDirection;
-    if (yarnDirection.lengthSq() > 1e-10) transformArray[4] = yarnDirection;
-
-    const below = this.graph.edges
-      .filter((edge) => edge.direction === KnitEdgeDirection.COLUMN && edge.to === node.id)
-      .map((edge) => this.graph.nodes[edge.from])
-      .filter(Boolean);
-    if (below.length === 0) return;
-
-    const belowCentre = below.reduce(
-      (sum, candidate) => sum.add(candidate.position),
-      new THREE.Vector3(),
-    ).divideScalar(below.length);
-    const columnDirection = node.position.clone().sub(belowCentre);
-    if (columnDirection.lengthSq() <= 1e-10) return;
-    columnDirection.normalize();
-    transformArray[3] = columnDirection;
-    transformArray[1] = transformArray[0].clone().add(columnDirection);
-  }
-
   updateInstancedMeshes(node : KnitNode3D) {
 
     let knit_matrix = new THREE.Matrix4();
     let tube_matrix = new THREE.Matrix4();
     
     let transform_array = this.graph.knitPath(node.id).map((point) => point.clone());
-
-    this.stabilizeTerminalRoundTransform(node, transform_array);
 
     // Some stitches (e.g., cast-on/degenerated paths) can yield incomplete paths.
     // Skip instanced transform updates for those nodes instead.
@@ -293,100 +238,40 @@ export class PatternViz3D {
       }
     }
 
-    knit_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0]));
-
-    let rot_quat = new THREE.Quaternion();
-    let tmp = new THREE.Vector3();
-
-    if (node.mode === KnitMode.ROUND) {
-      // rotate facing centre
-      tmp.copy(transform_array[2]).normalize();
-
-      if(node.type == KnitNodeType.PURL) {
-        rot_quat.setFromUnitVectors(new THREE.Vector3(-1, 0, 0), tmp);
-      }
-      else {
-        // apply quaternion rotation to matrix
-        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
-      }
-      rot_quat.z = 0;
-      knit_matrix.multiply(new THREE.Matrix4().makeRotationFromQuaternion(rot_quat));
-
-      // shearing
-      tmp.copy(transform_array[3]);
-      rot_quat.invert();
-      tmp.applyQuaternion(rot_quat);
-      let yx_shear = -tmp.x;
-      let yz_shear = -tmp.z;
-
-      knit_matrix.multiply(new THREE.Matrix4().makeShear(0, 0, yx_shear, yz_shear, 0, 0));
-    } else { // if FLAT KnitModeC
-      // rotate if PURL
-      if(node.type == KnitNodeType.PURL) {
-        // apply simple rotation to matrix
-        knit_matrix.multiply(new THREE.Matrix4().makeRotationY(Math.PI));
-      }
-
-      // shearing
-      let yx_shear = -transform_array[3].x;
-      let yz_shear = -transform_array[3].z;
-      if  (node.type == KnitNodeType.PURL) { // invert shearing because previously rotated
-        yx_shear = -yx_shear;
-        yz_shear = -yz_shear;
-      }
-      knit_matrix.multiply(new THREE.Matrix4().makeShear(0, 0, yx_shear, yz_shear, 0, 0));
-    }
-
-    if (node.mergeFanIn > 1) {
-      const widen = 1 + 0.75 * (node.mergeFanIn - 1);
-      knit_matrix.multiply(new THREE.Matrix4().makeScale(widen, 1, 1));
-    }
+    const [origin, , tangent, rise, link] = transform_array;
+    tangent.normalize();
+    const recessed = this.graph.isRecessed(node);
+    const depth = node.normal.clone().multiplyScalar(recessed ? -1 : 1);
+    if (node.yarn_over) tangent.multiplyScalar(1.4);
+    // Template heads point along -Y. Preserve the signed lean and crossing depth.
+    knit_matrix.makeBasis(tangent, rise.negate(), depth).setPosition(origin);
 
     this.inst_knitmesh.setMatrixAt(node.id, knit_matrix);
     this.inst_knitmesh.instanceMatrix.needsUpdate = true;
 
     // yarn color change
-      this.inst_knitmesh.setColorAt(node.id, new THREE.Color(node.yarnSpec.color));
+      const yarn = new THREE.Color(node.yarnSpec.color);
+      // Approximate the shadow between raised ribs without a shadow-map pass.
+      if (this.graph.closure === "gather" && recessed) yarn.multiplyScalar(0.65);
+      this.inst_knitmesh.setColorAt(node.id, yarn);
       this.inst_knitmesh.instanceColor.needsUpdate = true;
 
 
     // tube connection
-    tmp.copy(transform_array[4]).normalize();
-    let tmp2 = new THREE.Vector3().copy(tmp).multiplyScalar(0.6*this.graph.cfg.loop_width);
-
-    if (node.mode === KnitMode.ROUND) {
-      let tmp3 = new THREE.Vector3().copy(node.normal).multiplyScalar(0.02);
-      tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(tmp2).add(tmp3)));
-      tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[4].length() - tmp2.length()*2, 1, 1));
-      rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
-      // rot_quat.w = rot_quat.w*0.75;
-    } else { // if FLAT KnitModeC
-      if (this.graph.getNode(node.id + 1).start_of_row) {
-        if (node.position.x >= 0) {
-          tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(new THREE.Vector3(0.6*this.graph.cfg.loop_width, 0, 0))));
-        } else {
-          tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].sub(new THREE.Vector3(0.6*this.graph.cfg.loop_width, 0, 0))));
-        }
-        tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[3].length() - tmp2.length()*2, 1, 1));
-        tmp.copy(transform_array[3]).normalize();
-        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
-
-      } else if (node.start_of_row) {
-        tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(tmp2)));
-        tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[4].length() - tmp2.length()*2, 1, 1));
-        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
-      } else {
-        tube_matrix.multiply(new THREE.Matrix4().makeTranslation(transform_array[0].add(tmp2)));
-        tube_matrix.multiply(new THREE.Matrix4().makeScale(transform_array[4].length() - tmp2.length()*2, 1, 1));
-        rot_quat.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tmp);
-        rot_quat.w = rot_quat.w*0.5;
-      }
+    const length = link.length();
+    const inset = Math.min(length / 2, 0.6 * this.graph.cfg.loop_width);
+    if (length <= 2 * inset) {
+      tube_matrix.makeScale(0, 0, 0);
+    } else {
+      link.normalize();
+      tube_matrix.compose(origin.addScaledVector(link, inset),
+        new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(1, 0, 0), link),
+        new THREE.Vector3(length - 2 * inset, 1, 1));
     }
-    tube_matrix.multiply(new THREE.Matrix4().makeRotationFromQuaternion(rot_quat));
     this.inst_tubemesh.setMatrixAt(node.id, tube_matrix);
     this.inst_tubemesh.instanceMatrix.needsUpdate = true;
 
-    this.inst_tubemesh.setColorAt(node.id, new THREE.Color(node.yarnSpec.color));
+    this.inst_tubemesh.setColorAt(node.id, yarn);
     this.inst_tubemesh.instanceColor.needsUpdate = true;
 
     // check for increase
@@ -452,13 +337,6 @@ export class PatternViz3D {
     return box;
   }
 
-  private applyDisplayRotation() {
-    // Keep row 0 (cast-on) at the top to match the top-to-bottom row order of all editors:
-    // flat layout already grows downward (-Y), while round layout grows upward (+Y) and flips via rotation.x = PI.
-    this.contentRoot.rotation.x = this.graph.round ? Math.PI : 0;
-    this.contentRoot.updateMatrixWorld(true);
-  }
-
   computeKnits(): Promise<void> {
     this.computePromise ??= this.buildKnits();
     return this.computePromise;
@@ -469,8 +347,6 @@ export class PatternViz3D {
     this.initPool();
     await this.graph.computeHeuristics();
     this.initInstancedMeshes();
-    this.applyDisplayRotation();
-    console.log("Computed graph", this.graph);
     let id = 0;
     let sphere_matrix = new THREE.Matrix4();
     let leftover_path = null;
@@ -493,28 +369,8 @@ export class PatternViz3D {
         sphere_matrix.scale(new THREE.Vector3(1/3, 1/3, 1/3));
       }
 
-      for (let edges of this.graph.outgoing(node)) {
-        let to = this.graph.nodes[edges.to];
-        let dir = to.position.clone().sub(node.position);
-        let outgoing_helper = new THREE.ArrowHelper(
-          dir.clone().divideScalar(dir.length()),
-          node.position,
-          dir.length(),
-          0xffff00 + id,
-        );
-        outgoing_helper.visible = this.show_edges;
-        this.contentRoot.add(outgoing_helper);
-        node.outgoing_helpers.push(outgoing_helper);
-      }
       this.inst_nodemesh.visible = this.show_nodes;
 
-
-      node.normal_helper = new THREE.ArrowHelper(node.normal, node.position, 1, 0xff0000);
-      node.normal_helper.visible = this.show_normals;
-      this.contentRoot.add(node.normal_helper);
-      node.force_helper = new THREE.ArrowHelper(node.force, node.position, 1, 0x00ff00);
-      node.force_helper.visible = this.show_forces;
-      this.contentRoot.add(node.force_helper);
 
       leftover_path = null;
       if(node.instanced) {
@@ -556,6 +412,7 @@ export class PatternViz3D {
 
 
         let mesh = new THREE.Mesh(geometry, material);
+        mesh.userData.nodeId = node.id;
 
         node.curve = curve;
         node.yarn_geometry = geometry;
@@ -631,6 +488,22 @@ export class PatternViz3D {
     if (this.inst_nodemesh) this.inst_nodemesh.visible = this.show_nodes || this.hasMarkedNodes();
     for (const node_id in this.graph.nodes) {
       const node = this.graph.nodes[node_id];
+      if (this.show_normals && !node.normal_helper) {
+        node.normal_helper = new THREE.ArrowHelper(node.normal, node.position, 1, 0xff0000);
+        this.contentRoot.add(node.normal_helper);
+      }
+      if (this.show_forces && !node.force_helper) {
+        node.force_helper = new THREE.ArrowHelper(node.force, node.position, 1, 0x00ff00);
+        this.contentRoot.add(node.force_helper);
+      }
+      if (this.show_edges && !node.outgoing_helpers.length) {
+        for (const edge of this.graph.outgoing(node)) {
+          const dir = this.graph.nodes[edge.to].position.clone().sub(node.position);
+          const helper = new THREE.ArrowHelper(dir.clone().normalize(), node.position, dir.length(), 0xffff00);
+          this.contentRoot.add(helper);
+          node.outgoing_helpers.push(helper);
+        }
+      }
       node.preRender(this);
     }
     for (const listener of this.eventListeners.render) {

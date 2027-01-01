@@ -21,7 +21,6 @@ export class KnitNode3D extends KnitNode {
   inc_node_ids: number[] = [];
   has_above_node: boolean = false;
   instanced: boolean = true;
-  mergeFanIn: number = 1;
 
   node_sphere_mesh: THREE.Mesh;
   normal_helper: THREE.ArrowHelper;
