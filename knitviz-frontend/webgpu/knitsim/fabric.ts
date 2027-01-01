@@ -91,6 +91,9 @@ export class Fabric {
   layerSpacing = 0;
   readonly pins = new Map<number, Vector3>();
   grab: { index: number; target: Vector3; offsets: Map<number, Vector3> } | null = null;
+  private recoveryTarget: Vector3[] | null = null;
+  private recovering = false;
+  private readonly recoveryRate: number;
   private readonly rest: Vector3[];
   private readonly constraints: Constraint[];
   private readonly springs: Float32Array;
@@ -114,6 +117,12 @@ export class Fabric {
   constructor(readonly positions: Vector3[], edges: Edge[], readonly material: FabricMaterial,
     private readonly device: GPUDevice) {
     if (!device) throw new Error("WebGPU is required for fabric physics");
+    // Scale return speed by normalized stiffness, mass, and damping. These are
+    // solver estimates, since the references do not report post-release recovery times.
+    const stiffnessRatio = (material.row + material.column) / (defaultMaterial.row + defaultMaterial.column);
+    const massRatio = material.mass / defaultMaterial.mass;
+    const dampingRatio = material.damping / defaultMaterial.damping;
+    this.recoveryRate = 8 * Math.sqrt(stiffnessRatio / massRatio) / dampingRatio;
     this.rest = positions.map(p => p.clone());
     this.velocity = positions.map(() => new Vector3());
     this.quietStart = positions.map(p => p.clone());
@@ -199,6 +208,9 @@ export class Fabric {
   grabAt(index: number) {
     this.fittedCycle = false;
     this.courseTension = 0;
+    this.recoveryTarget = this.positions.map(position => position.clone());
+    this.recovering = false;
+    this.quietSeconds = 0;
     const target = this.positions[index].clone();
     const offsets = new Map<number, Vector3>();
     for (const { a, b, kind } of this.constraints) {
@@ -207,6 +219,13 @@ export class Fabric {
       if (!this.pins.has(neighbor)) offsets.set(neighbor, this.positions[neighbor].clone().sub(target));
     }
     this.grab = { index, target, offsets };
+  }
+
+  releaseGrab() {
+    if (!this.grab) return;
+    this.grab = null;
+    this.recovering = this.recoveryTarget !== null;
+    this.quietSeconds = 0;
   }
 
   transform(delta: Matrix4) {
@@ -230,6 +249,8 @@ export class Fabric {
     this.fittedCycle = !!this.fittedStart;
     this.loadTime = this.courseTension = this.quietSeconds = 0;
     this.grab = null;
+    this.recoveryTarget = null;
+    this.recovering = false;
     this.positions.forEach((p, i) => {
       p.copy(this.fittedStart?.[i] ?? this.rest[i]);
       this.velocity[i].set(0, 0, 0);
@@ -308,16 +329,24 @@ export class Fabric {
       const next = new Vector3();
       positions.forEach((p, i) => {
         next.fromArray(result, i * stride);
+        if (this.recovering && this.recoveryTarget) {
+          next.lerp(this.recoveryTarget[i], 1 - Math.exp(-this.recoveryRate * dt));
+        }
         maxSquared = Math.max(maxSquared, p.distanceToSquared(next));
         if (next.distanceToSquared(this.quietStart[i]) > 0.05 ** 2) moving = true;
         p.copy(next);
-        this.velocity[i].fromArray(result, i * stride + 4);
+        if (this.recovering) this.velocity[i].set(0, 0, 0);
+        else this.velocity[i].fromArray(result, i * stride + 4);
       });
       if (!Number.isFinite(maxSquared)) throw new Error("Invalid WebGPU fabric displacement");
       if (moving) {
         this.quietSeconds = 0;
         positions.forEach((p, i) => this.quietStart[i].copy(p));
       } else this.quietSeconds += dt;
+      if (this.recovering && this.quietSeconds >= 0.75) {
+        this.recovering = false;
+        this.recoveryTarget = null;
+      }
       if (this.stretch && this.settled) {
         positions.forEach((p, i) => p.copy(this.rest[i]));
         this.velocity.forEach(v => v.set(0, 0, 0));

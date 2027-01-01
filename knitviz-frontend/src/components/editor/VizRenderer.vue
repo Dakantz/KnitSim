@@ -6,7 +6,7 @@ import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Hand, Move, RotateCcw, Rotate3d, SlidersHorizontal } from "@lucide/vue";
 import { bustProfile, Drape, type Swatch } from "@/knitgraph/3d/drape";
 import { footCollider, sections } from "@/knitgraph/3d/foot";
-import { defaultMaterial, maxFrameSeconds, physicsHz } from "../../../webgpu/knitsim/fabric";
+import { defaultMaterial, maxFrameSeconds, physicsHz, type Fabric } from "../../../webgpu/knitsim/fabric";
 import { snapshotToGraph, type GraphSnapshot } from "@/knitgraph/snapshot";
 import { PatternViz3D } from "@/knitgraph/3d/viz";
 import { frontViewFrameOptions, PreviewOrbit } from "@/three/previewOrbit";
@@ -200,9 +200,15 @@ const hasTransformTarget = ref(false);
 
 const updateTransformTarget = () => {
   if (!transformControls) return;
-  const target = grabbing.value || !props.gizmosVisible ? null : knitTransformRoot;
+  const canTransform = props.gizmosVisible && !grabbing.value;
+  transformControls.enabled = canTransform;
+  transformControls.getHelper().visible = canTransform;
+  const target = canTransform ? knitTransformRoot : null;
   if (target) transformControls.attach(target);
   else transformControls.detach();
+  if (sharedStage) {
+    sharedStage.controls.enabled = !transformInteraction && !(viz.value?.isDrawingMode ?? false);
+  }
   hasTransformTarget.value = Boolean(knitTransformRoot);
   transformControls.setSpace("world");
   transformControls.setMode(gizmoMode.value);
@@ -367,7 +373,6 @@ const setCanvasVisible = (isVisible: boolean) => {
 
 const setGizmosVisible = (visible: boolean) => {
   if (transformControls) {
-    transformControls.enabled = visible;
     updateTransformTarget();
   }
 };
@@ -631,7 +636,7 @@ const startRun = (snapshot: GraphSnapshot) => {
   const preservedView = hasFramedPreview && sameGarment ? saveView() : null;
   disposeViz();
 
-  grabbing.value = !!props.target;
+  grabbing.value = false;
   handOverKnit.value = false;
   setStatusLoading();
 
@@ -793,6 +798,7 @@ const stopSimulation = () => {
     return;
   }
   stopSimulationLoop();
+  startGrabPhysics();
   setStatus({
     isRunning: false,
   });
@@ -976,20 +982,31 @@ const dragPlane = new THREE.Plane();
 const dragOffset = new THREE.Vector3();
 const dragPoint = new THREE.Vector3();
 let grabbedPointer: number | null = null;
+let grabbedFabric: Fabric | null = null;
 let grabFrameId: number | null = null;
 let grabPhysicsActive = false;
+let grabStepInFlight = false;
 const stepGrab = async () => {
-  if (!grabPhysicsActive || simulationRunning.value || !viz.value?.drape) return;
+  if (!grabPhysicsActive) return;
+  if (simulationRunning.value || !viz.value?.drape) {
+    grabPhysicsActive = false;
+    grabFrameId = null;
+    return;
+  }
+  if (grabStepInFlight) return;
+  grabStepInFlight = true;
   const current = viz.value;
   try {
     await current.stepSim(1 / physicsHz);
   } catch (error) {
+    grabStepInFlight = false;
     console.error("Fabric grab step failed:", error);
     grabPhysicsActive = false;
     grabFrameId = null;
-    releaseGrab();
+    releaseGrab(undefined, false);
     return;
   }
+  grabStepInFlight = false;
   if (viz.value !== current || simulationRunning.value) {
     grabPhysicsActive = false;
     return;
@@ -1000,8 +1017,20 @@ const stepGrab = async () => {
     return;
   }
   if (grabPhysicsActive) {
-    grabFrameId = window.requestAnimationFrame(() => void stepGrab());
+    scheduleGrabStep();
   }
+};
+const scheduleGrabStep = () => {
+  if (!grabPhysicsActive || grabStepInFlight || grabFrameId !== null) return;
+  grabFrameId = window.requestAnimationFrame(() => {
+    grabFrameId = null;
+    void stepGrab();
+  });
+};
+const startGrabPhysics = () => {
+  if (!isMounted.value || simulationRunning.value || !viz.value?.drape || viz.value.drape.fabric.settled) return;
+  grabPhysicsActive = true;
+  scheduleGrabStep();
 };
 const pickFabric = (event: PointerEvent) => {
   const current = viz.value;
@@ -1030,13 +1059,11 @@ const beginGrab = (event: PointerEvent) => {
   if (!current.raycaster.ray.intersectPlane(dragPlane, dragPoint)) return;
   dragOffset.subVectors(target, dragPoint);
   fabric.grabAt(index);
+  grabbedFabric = fabric;
   grabbedPointer = event.pointerId;
   holding.value = true;
   canvasRef.value.setPointerCapture(event.pointerId);
-  if (!simulationRunning.value) {
-    grabPhysicsActive = true;
-    grabFrameId = window.requestAnimationFrame(() => void stepGrab());
-  }
+  startGrabPhysics();
 };
 
 const moveGrab = (event: PointerEvent) => {
@@ -1066,17 +1093,36 @@ const changeGrabDepth = (event: WheelEvent) => {
   dragTo(event);
 };
 
-function releaseGrab(event?: PointerEvent) {
+function releaseGrab(event?: PointerEvent, resumePhysics = true) {
   if (grabbedPointer === null || (event && event.pointerId !== grabbedPointer)) return;
   const id = grabbedPointer;
   grabbedPointer = null;
   holding.value = false;
+  grabbedFabric?.releaseGrab();
+  grabbedFabric = null;
   if (canvasRef.value?.hasPointerCapture(id)) canvasRef.value.releasePointerCapture(id);
-  if (viz.value?.drape) viz.value.drape.fabric.grab = null;
+  if (resumePhysics) startGrabPhysics();
 }
+
+const releaseGrabOnBlur = () => releaseGrab();
+const releaseGrabOnPointerEnd = (event: PointerEvent) => releaseGrab(event);
+
+onMounted(() => {
+  window.addEventListener("pointerup", releaseGrabOnPointerEnd);
+  window.addEventListener("pointercancel", releaseGrabOnPointerEnd);
+  window.addEventListener("blur", releaseGrabOnBlur);
+});
 
 onBeforeUnmount(() => {
   isMounted.value = false;
+  grabPhysicsActive = false;
+  grabStepInFlight = false;
+  if (grabFrameId !== null) window.cancelAnimationFrame(grabFrameId);
+  grabFrameId = null;
+  releaseGrab(undefined, false);
+  window.removeEventListener("pointerup", releaseGrabOnPointerEnd);
+  window.removeEventListener("pointercancel", releaseGrabOnPointerEnd);
+  window.removeEventListener("blur", releaseGrabOnBlur);
   if (resizeObserver.value) {
     resizeObserver.value.disconnect();
     resizeObserver.value = null;
@@ -1150,7 +1196,7 @@ defineExpose({
         <span></span>
       </div>
       <div
-        v-if="gizmosVisible"
+        v-if="gizmosVisible && !grabbing"
         class="pointer-events-auto ms-auto flex min-w-0 flex-wrap items-center justify-end gap-1 rounded-xl border border-border/80 bg-background/90 p-1 shadow-sm backdrop-blur-sm"
       >
         <Button
