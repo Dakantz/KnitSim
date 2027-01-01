@@ -976,6 +976,33 @@ const dragPlane = new THREE.Plane();
 const dragOffset = new THREE.Vector3();
 const dragPoint = new THREE.Vector3();
 let grabbedPointer: number | null = null;
+let grabFrameId: number | null = null;
+let grabPhysicsActive = false;
+const stepGrab = async () => {
+  if (!grabPhysicsActive || simulationRunning.value || !viz.value?.drape) return;
+  const current = viz.value;
+  try {
+    await current.stepSim(1 / physicsHz);
+  } catch (error) {
+    console.error("Fabric grab step failed:", error);
+    grabPhysicsActive = false;
+    grabFrameId = null;
+    releaseGrab();
+    return;
+  }
+  if (viz.value !== current || simulationRunning.value) {
+    grabPhysicsActive = false;
+    return;
+  }
+  if (grabbedPointer === null && current.drape?.fabric.settled) {
+    grabPhysicsActive = false;
+    grabFrameId = null;
+    return;
+  }
+  if (grabPhysicsActive) {
+    grabFrameId = window.requestAnimationFrame(() => void stepGrab());
+  }
+};
 const pickFabric = (event: PointerEvent) => {
   const current = viz.value;
   if (!current || current.isDrawingMode || !grabbing.value) return null;
@@ -995,7 +1022,7 @@ const beginGrab = (event: PointerEvent) => {
   const node = pickFabric(event);
   if (!node) return;
   event.stopImmediatePropagation();
-  if (!current.drape || !simulationRunning.value) return;
+  if (!current.drape) return;
   const index = current.drape.particle(current.graph.getNodes().indexOf(node));
   const fabric = current.drape.fabric;
   const target = fabric.positions[index];
@@ -1006,6 +1033,10 @@ const beginGrab = (event: PointerEvent) => {
   grabbedPointer = event.pointerId;
   holding.value = true;
   canvasRef.value.setPointerCapture(event.pointerId);
+  if (!simulationRunning.value) {
+    grabPhysicsActive = true;
+    grabFrameId = window.requestAnimationFrame(() => void stepGrab());
+  }
 };
 
 const moveGrab = (event: PointerEvent) => {
