@@ -12,6 +12,9 @@ const shader = [commonShader, graphLayoutShader, graphPathsShader, knitSimShader
 
 export class KnitSim {
   private device: GPUDevice | null = null;
+  get physicsDevice() {
+    return this.device;
+  }
   private nodes: GPUBuffer | null = null;
   private edges: GPUBuffer | null = null;
   private edgeOffsets: GPUBuffer | null = null;
