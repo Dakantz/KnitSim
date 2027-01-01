@@ -4,7 +4,7 @@ import { Matrix3, type Matrix4, Vector3 } from "three";
 import shader from "./fabric.wgsl?raw";
 
 type Edge = { a: number; b: number; kind: "row" | "column" | "seam" };
-type Spring = Edge["kind"] | "shear" | "bend";
+type Spring = Edge["kind"] | "shear" | "bendRow" | "bendColumn";
 type Constraint = { a: number; b: number; kind: Spring };
 export type ContactProfile = { origin: Vector3; clearance: number } &
   ({ scale: number; sections: number[][] } | { radii: Float64Array; spacing: number });
@@ -32,7 +32,7 @@ export function stretchLimits(material: FabricMaterial) {
 }
 export const defaultMaterial: FabricMaterial = {
   mass: 0.00002, gravity: 981, damping: 3, viscosity: 0, friction: 0.5,
-  row: 12, column: 30, seam: 60, shear: 2, bend: 0.4,
+  row: 12, column: 30, seam: 60, shear: 2, bendRow: 0.4, bendColumn: 0.4,
 };
 
 function buildConstraints(rest: Vector3[], edges: Edge[]) {
@@ -62,7 +62,9 @@ function buildConstraints(rest: Vector3[], edges: Edge[]) {
       for (let j = i + 1; j < links.length; j++) {
         const b = links[j].index;
         if (links[i].kind !== links[j].kind) add(a, b, "shear");
-        else if (u.dot(v.subVectors(rest[b], rest[center])) < 0) add(a, b, "bend");
+        else if (u.dot(v.subVectors(rest[b], rest[center])) < 0) {
+          add(a, b, links[i].kind === "row" ? "bendRow" : "bendColumn");
+        }
       }
     }
   });
@@ -162,7 +164,7 @@ export class Fabric {
     this.params[15] = 1;
     const limits = stretchLimits(this.material);
     this.constraints.forEach(({ a, b, kind }, i) => {
-      if (kind === "bend" || kind === "shear") return;
+      if (kind === "bendRow" || kind === "bendColumn" || kind === "shear") return;
       // Fit can already lengthen an edge, especially around the heel. Limit
       // additional strain without treating the saved pose as a new spring rest.
       const length = Math.max(this.rest[a].distanceTo(this.rest[b]), reference[a].distanceTo(reference[b]));

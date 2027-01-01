@@ -29,7 +29,7 @@ const initialStatus: VizStatus = {
 const swatch = ref<Swatch>({
   stitches: 22, rows: 28, diameter: 1.8, head: 55, cuff: 5, holdBrim: true, yarn: "merino",
   row: defaultMaterial.row, column: defaultMaterial.column,
-  bend: defaultMaterial.bend, friction: defaultMaterial.friction,
+  bend: defaultMaterial.bendRow, friction: defaultMaterial.friction,
 });
 const draft = reactive({ ...swatch.value });
 let swatchApplied = false;
@@ -1122,30 +1122,10 @@ defineExpose({
       <form v-if="settingsOpen" class="fabric-panel" @submit.prevent="applySwatch">
         <strong>{{ t('gizmo.fabric') }}</strong>
         <select v-model="draft.yarn" :aria-label="t('gizmo.fabric')">
-          <option value="merino">{{ t('gizmo.merino') }} · 100%</option>
-          <option value="alpaca">Berroco Ultra Alpaca · 500 tex</option>
-          <option value="conventional">{{ t('gizmo.wool') }} · 43.75 tex</option>
-          <option value="organic">{{ t('gizmo.organic') }} · 39.58 tex</option>
+          <option value="merino">{{ t('gizmo.merino') }}</option>
+          <option value="conventional">{{ t('gizmo.wool') }}</option>
+          <option value="organic">{{ t('gizmo.organic') }}</option>
         </select>
-        <span>{{ t('gizmo.gauge') }}</span>
-        <div class="flex gap-1">
-          <input v-model.number="draft.stitches" type="number" min="1" max="200" step="any" required :aria-label="t('preview.stitches')" />
-          <input v-model.number="draft.rows" type="number" min="1" max="200" step="any" required :aria-label="t('footer.rows')" />
-        </div>
-        <label>{{ t('gizmo.diameter') }}<input v-model.number="draft.diameter" type="number" min="0.1" max="10" step="any" required /></label>
-        <label v-if="target === 'bust'">{{ t('gizmo.head') }}<input v-model.number="draft.head" type="number" min="20" max="90" step="any" required /></label>
-        <label v-if="viz?.graph.closure === 'gather'">{{ t('gizmo.cuff') }}<input v-model.number="draft.cuff" type="number" min="0" step="any" required /></label>
-        <label v-if="target === 'bust'">
-          <input v-model="draft.holdBrim" type="checkbox" /> {{ t('gizmo.holdBrim') }}
-        </label>
-        <details>
-          <summary>{{ t('gizmo.solver') }}</summary>
-          <label>{{ t('gizmo.row') }}<input v-model.number="draft.row" type="number" min="0" step="any" required /></label>
-          <label>{{ t('gizmo.column') }}<input v-model.number="draft.column" type="number" min="0" step="any" required /></label>
-          <label>{{ t('gizmo.bend') }}<input v-model.number="draft.bend" type="number" min="0" step="any" required /></label>
-          <label>{{ t('gizmo.friction') }}<input v-model.number="draft.friction" type="number" min="0" step="any" required /></label>
-        </details>
-        <span>{{ t('gizmo.estimate') }}</span>
         <Button size="xs" type="submit">{{ t('gizmo.apply') }}</Button>
       </form>
     </div>

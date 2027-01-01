@@ -15,28 +15,30 @@ export type Swatch = {
   column: number;
   bend: number;
   friction: number;
-  yarn: "merino" | "alpaca" | "conventional" | "organic";
+  yarn: "merino" | "conventional" | "organic";
 };
 
 export function swatchMaterial(swatch: Swatch, loopsPerParticle: number) {
   const area = 0.01 / (swatch.rows * swatch.stitches);
-  const loopMetres = 0.2 / swatch.rows + 0.3 / swatch.stitches;
-  // Reference fabrics, not inherent fibre properties: R7 Table 2 and Scott et al. p. 3.
-  const density = {
-    merino: 0.504, conventional: 0.31505, organic: 0.27770,
-    alpaca: 0.0005 * loopMetres / area,
-  }[swatch.yarn];
-  // Equal specific stiffness and a common dashpot are modeling assumptions.
-  // Scott et al. Table 10: untreated Merino strains 79% course, 52% wale.
+  // Areal mass densities in kg/m²: R7 dry-relaxed Milano samples and R8 Merino jersey.
+  const density = { merino: 0.504, conventional: 0.31505, organic: 0.27770 }[swatch.yarn];
+  // R8 Table 10 gives untreated Merino elongations of 79% coursewise and 52% walewise.
+  // Milano tensile stiffness is not reported by R7, so its shared specific-stiffness
+  // scaling remains an explicit estimate rather than a measured stretch curve.
   const ratio = density / 0.31505;
   const row = swatch.row * ratio;
   const column = swatch.yarn === "merino"
     ? swatch.column * ratio * (79 / 52) * (defaultMaterial.row / defaultMaterial.column)
     : swatch.column * ratio;
+  // R7 Table 3 dry-relaxed bending stiffness (N·m²), normalized to conventional
+  // wool. Row follows course direction; column follows wale direction.
+  const bendRowRatio = swatch.yarn === "organic" ? 1.01 / 1.44 : 1;
+  const bendColumnRatio = swatch.yarn === "organic" ? 3.00 / 3.08 : 1;
   return {
     ...defaultMaterial, mass: density * area * loopsPerParticle,
     row, column, viscosity: 5, damping: defaultMaterial.damping / ratio,
-    bend: swatch.bend * (swatch.yarn === "organic" ? 1.01 / 1.44 : 1),
+    bendRow: swatch.bend * bendRowRatio,
+    bendColumn: swatch.bend * bendColumnRatio,
     friction: swatch.friction,
   };
 }
