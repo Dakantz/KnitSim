@@ -180,7 +180,14 @@ export const useGlobalEditorStore = defineStore("globalEditor", () => {
     rebuildNow();
   };
 
-  const loadSample = (name: string) => setWorkspace(structuredClone(samples[name]));
+  const loadSample = (name: string) => {
+    clearSelection();
+    ui.hoveredNodeId = null;
+    ui.hoveredStitchIds = [];
+    ui.hoveredPassIds = [];
+    ui.hoverSource = null;
+    setWorkspace(structuredClone(samples[name]));
+  };
   const paintChart = (changes: ChartChanges) => setWorkspace(writeChartCells(state.workspace, changes));
 
   rebuildNow();
