@@ -129,7 +129,7 @@ export const samples: Record<string, WorkspaceJson> = {
     "ribscarf",
     castOn(22, "FLAT", CRANBERRY),
     repeat(
-      10,
+      108,
       row([SLIP, 1, CRANBERRY], repeat(5, [K, 2, CRANBERRY], [P, 2, CRANBERRY]), [K, 1, CRANBERRY]),
       row([SLIP, 1, CRANBERRY], repeat(5, [K, 2, CRANBERRY], [P, 2, CRANBERRY]), [P, 1, CRANBERRY]),
     ),
