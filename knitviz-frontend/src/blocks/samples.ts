@@ -1,4 +1,5 @@
 import { eachBlock, type BlockJson, type WorkspaceJson } from "@/blocks/workspaceJson";
+import type { KnitClosure } from "@/knitgraph";
 
 type StitchRun = [type: string, stitches: number, colour: string];
 
@@ -13,9 +14,9 @@ const BO = "knit_bind_off";
 const chain = (blocks: BlockJson[]): BlockJson =>
   blocks.reduceRight((next, block) => ({ ...block, next: { block: next } }));
 
-const castOn = (STITCHES: number, MODE: "FLAT" | "ROUND", COLOR?: string): BlockJson => ({
+const castOn = (STITCHES: number, MODE: "FLAT" | "ROUND", COLOR?: string, CLOSURE?: KnitClosure): BlockJson => ({
   type: "knit_cast_on",
-  fields: COLOR ? { STITCHES, MODE, COLOR } : { STITCHES, MODE },
+  fields: { STITCHES, MODE, ...(COLOR && { COLOR }), ...(CLOSURE && { CLOSURE }) },
 });
 
 const run = (part: StitchRun | BlockJson): BlockJson =>
@@ -33,9 +34,7 @@ const repeat = (TIMES: number, ...body: (StitchRun | BlockJson)[]): BlockJson =>
 });
 
 const LACE = "#7a5ce0";
-const BRIM = "#4758a6";
-const HAT = "#6b8afd";
-const CROWN = "#5670d1";
+const HAT = "#796f63";
 const OCHRE = "#d97706";
 const SAGE = "#059669";
 const CRANBERRY = "#b91c1c";
@@ -46,8 +45,30 @@ const CREAM = "#cbd5e1";
 const CRIMSON = "#dc2626";
 const PLUM = "#7c3aed";
 
-const crownRound = (knits: number): BlockJson =>
-  row(repeat(4, ...(knits ? [[K, knits, CROWN] as StitchRun] : []), [K2TOG, 1, CROWN]));
+// Two by Two (Anne G.): move the marker one stitch into K2, then shape four equal sections.
+const ribRuns = (stitches: string[]): StitchRun[] => {
+  const runs: StitchRun[] = [];
+  for (const stitch of stitches) {
+    const last = runs[runs.length - 1];
+    if (last?.[0] === stitch) last[1]++;
+    else runs.push([stitch, 1, HAT]);
+  }
+  return runs;
+};
+
+const beanieCrown = (): BlockJson[] => {
+  const rounds: BlockJson[] = [];
+  let section = Array.from({ length: 28 }, (_, i) => [K, P, P, K][i % 4]);
+  while (section.length > 4) {
+    const middle = section.slice(2, -2);
+    const decrease = row(repeat(4, [SSK, 1, HAT], ...ribRuns(middle), [K2TOG, 1, HAT]));
+    if (!rounds.length) decrease.fields = { OFFSET: 1 };
+    rounds.push(decrease);
+    section = [K, ...middle, K];
+    if (section.length >= 12) rounds.push(row(repeat(4, ...ribRuns(section))));
+  }
+  return rounds;
+};
 
 const wedgeToeDecrease = (knits: number): BlockJson =>
   row(
@@ -143,14 +164,10 @@ export const samples: Record<string, WorkspaceJson> = {
   ),
   Beanie: sample(
     "beanie",
-    castOn(24, "ROUND", BRIM),
-    repeat(3, row(repeat(6, [K, 2, BRIM], [P, 2, BRIM]))),
-    repeat(4, row([K, 24, HAT])),
-    crownRound(4),
-    crownRound(3),
-    crownRound(2),
-    crownRound(1),
-    crownRound(0),
+    castOn(112, "ROUND", HAT, "gather"),
+    // Cropped variant; use 60–68 rounds for the printed length at 28 rounds/10 cm.
+    repeat(44, row(repeat(28, [K, 2, HAT], [P, 2, HAT]))),
+    ...beanieCrown(),
   ),
   "Top-Down Sock (Wedge Toe)": sample(
     "sock",
