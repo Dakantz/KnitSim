@@ -5,6 +5,8 @@ import * as d3 from "d3";
 import * as THREE from "three";
 
 export class KnitNode3D extends KnitNode {
+  boundLoop = new THREE.Matrix4();
+  boundLink = new THREE.Matrix4();
   position: THREE.Vector3 = new THREE.Vector3();
   knit_position: THREE.Vector3 = new THREE.Vector3();
   curve: THREE.CatmullRomCurve3;

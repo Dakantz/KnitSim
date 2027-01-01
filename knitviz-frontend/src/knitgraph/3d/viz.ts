@@ -8,6 +8,7 @@ import * as mjs from "mathjs";
 import GUI from "three/examples/jsm/libs/lil-gui.module.min.js";
 import type { GraphConfig } from "../sim/graph.types";
 import { KnitGraph3D } from "./graph";
+import { Drape, type Swatch } from "./drape";
 import type { KnitNode3D } from "./node";
 const CLICK_DRAG_TOLERANCE_PX = 4;
 const HIGHLIGHT_COLOR = new THREE.Color(0xd946ef);
@@ -68,6 +69,7 @@ export class PatternViz3D {
   show_edges = false;
   show_forces = false;
   show_nodes = true;
+  drape: Drape | null = null;
   show_labels = true;
   deferCompute = false;
   controls: PreviewOrbit | null = null;
