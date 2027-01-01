@@ -995,7 +995,6 @@ const beginGrab = (event: PointerEvent) => {
   const node = pickFabric(event);
   if (!node) return;
   event.stopImmediatePropagation();
-  if (!simulationRunning.value && props.target) startSimulation(0, true);
   if (!current.drape || !simulationRunning.value) return;
   const index = current.drape.particle(current.graph.getNodes().indexOf(node));
   const fabric = current.drape.fabric;
