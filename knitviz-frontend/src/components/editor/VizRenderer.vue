@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowR
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Move, RotateCcw, Rotate3d, SlidersHorizontal } from "@lucide/vue";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Hand, Move, RotateCcw, Rotate3d, SlidersHorizontal } from "@lucide/vue";
 import { bustProfile, Drape, type Swatch } from "@/knitgraph/3d/drape";
 import { footCollider, sections } from "@/knitgraph/3d/foot";
 import { defaultMaterial, maxFrameSeconds, physicsHz } from "../../../webgpu/knitsim/fabric";
@@ -35,6 +35,8 @@ const draft = reactive({ ...swatch.value });
 let swatchApplied = false;
 const settingsOpen = ref(false);
 const grabbing = ref(false);
+const handOverKnit = ref(false);
+const holding = ref(false);
 const fps = ref(0);
 let profile: ReturnType<typeof bustProfile> | null = null;
 const bustOrigin = new THREE.Vector3();
@@ -143,6 +145,7 @@ const status = reactive<VizStatus>({ ...initialStatus });
 let simulationGeneration = 0;
 const stopSimulationLoop = () => {
   simulationGeneration++;
+  releaseGrab();
   if (!props.target) grabbing.value = false;
   fps.value = 0;
   simulationRunning.value = false;
@@ -628,6 +631,8 @@ const startRun = (snapshot: GraphSnapshot) => {
   const preservedView = hasFramedPreview && sameGarment ? saveView() : null;
   disposeViz();
 
+  grabbing.value = !!props.target;
+  handOverKnit.value = false;
   setStatusLoading();
 
   const currentSnapshot = currentRunSnapshot.value;
@@ -953,6 +958,11 @@ const createRenderer = async (snapshot: GraphSnapshot, startedRunId: number, pre
 watch(() => props.gizmosVisible, setGizmosVisible);
 
 watch(gizmoMode, updateTransformTarget);
+watch(grabbing, () => {
+  handOverKnit.value = false;
+  updateTransformTarget();
+});
+
 const applySwatch = () => {
   swatchApplied = true;
   swatch.value = { ...draft };
@@ -961,6 +971,79 @@ const applySwatch = () => {
   hasFramedPreview = false;
   if (currentRunSnapshot.value) startRun(currentRunSnapshot.value);
 };
+
+const dragPlane = new THREE.Plane();
+const dragOffset = new THREE.Vector3();
+const dragPoint = new THREE.Vector3();
+let grabbedPointer: number | null = null;
+const pickFabric = (event: PointerEvent) => {
+  const current = viz.value;
+  if (!current || current.isDrawingMode || !grabbing.value) return null;
+  const { stitches, rows, diameter } = swatch.value;
+  const node = current.pickNode(event, Math.hypot(5 / stitches, 5 / rows) + diameter / 20);
+  if (node && humanTarget) {
+    const body = current.raycaster.intersectObject(humanTarget, true)[0];
+    const point = dragPoint.copy(node.position).applyMatrix4(current.contentRoot.matrixWorld);
+    if (body && body.distance + swatch.value.diameter / 10 < point.distanceTo(current.camera.position)) return null;
+  }
+  return node;
+};
+
+const beginGrab = (event: PointerEvent) => {
+  const current = viz.value;
+  if (!current || !status.isReady || event.button !== 0 || grabbedPointer !== null) return;
+  const node = pickFabric(event);
+  if (!node) return;
+  event.stopImmediatePropagation();
+  if (!simulationRunning.value && props.target) startSimulation(0, true);
+  if (!current.drape || !simulationRunning.value) return;
+  const index = current.drape.particle(current.graph.getNodes().indexOf(node));
+  const fabric = current.drape.fabric;
+  const target = fabric.positions[index];
+  dragPlane.setFromNormalAndCoplanarPoint(current.camera.getWorldDirection(new THREE.Vector3()), target);
+  if (!current.raycaster.ray.intersectPlane(dragPlane, dragPoint)) return;
+  dragOffset.subVectors(target, dragPoint);
+  fabric.grabAt(index);
+  grabbedPointer = event.pointerId;
+  holding.value = true;
+  canvasRef.value.setPointerCapture(event.pointerId);
+};
+
+const moveGrab = (event: PointerEvent) => {
+  if (grabbedPointer === null) {
+    handOverKnit.value = event.buttons === 0 && !!pickFabric(event);
+    return;
+  }
+  if (event.pointerId !== grabbedPointer) return;
+  dragTo(event);
+};
+
+const dragTo = (event: MouseEvent) => {
+  const current = viz.value;
+  const grab = current?.drape?.fabric.grab;
+  if (!grab) return;
+  const bounds = canvasRef.value.getBoundingClientRect();
+  current.pointer.set(2 * (event.clientX - bounds.x) / bounds.width - 1, 1 - 2 * (event.clientY - bounds.y) / bounds.height);
+  current.raycaster.setFromCamera(current.pointer, current.camera);
+  if (current.raycaster.ray.intersectPlane(dragPlane, dragPoint)) grab.target.copy(dragPoint).add(dragOffset);
+};
+
+const changeGrabDepth = (event: WheelEvent) => {
+  if (grabbedPointer === null) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  dragPlane.constant -= THREE.MathUtils.clamp(event.deltaY * 0.02, -2, 2);
+  dragTo(event);
+};
+
+function releaseGrab(event?: PointerEvent) {
+  if (grabbedPointer === null || (event && event.pointerId !== grabbedPointer)) return;
+  const id = grabbedPointer;
+  grabbedPointer = null;
+  holding.value = false;
+  if (canvasRef.value?.hasPointerCapture(id)) canvasRef.value.releasePointerCapture(id);
+  if (viz.value?.drape) viz.value.drape.fabric.grab = null;
+}
 
 onBeforeUnmount(() => {
   isMounted.value = false;
@@ -992,11 +1075,17 @@ defineExpose({
   <div class="viz-renderer @container rounded-md" ref="containerRef">
     <div :id="hostId" class="viz-host">
       <canvas ref="canvasRef" class="shared-viz-canvas" :class="{ hidden: !isCanvasVisible, invisible: status.isLoading && !!props.target }"
-></canvas>
+        :style="{ cursor: holding ? 'grabbing' : handOverKnit ? 'grab' : '' }"
+        @wheel.capture="changeGrabDepth" @pointerleave="handOverKnit = false"
+        @pointerdown.capture="beginGrab" @pointermove="moveGrab" @pointerup="releaseGrab"
+        @pointercancel="releaseGrab" @lostpointercapture="releaseGrab"></canvas>
     </div>
     <div v-if="status.isReady" class="absolute top-2 end-2 z-5 flex flex-col items-end gap-1">
       <div class="flex items-center gap-2 rounded-lg bg-background/90 p-1 text-xs">
         <span v-if="fps">{{ fps }} FPS</span>
+        <Button v-if="props.target || simulationRunning" size="icon-xs" :variant="grabbing ? 'secondary' : 'ghost'"
+          :aria-label="t('gizmo.grab')" :title="t('gizmo.grab')" :aria-pressed="grabbing"
+          @click="grabbing = !grabbing"><Hand /></Button>
         <Button size="icon-xs" variant="ghost" :title="t('gizmo.fabric')" :aria-label="t('gizmo.fabric')"
           :aria-expanded="settingsOpen" @click="settingsOpen = !settingsOpen"><SlidersHorizontal /></Button>
       </div>

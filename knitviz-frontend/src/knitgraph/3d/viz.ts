@@ -625,7 +625,7 @@ export class PatternViz3D {
   }
 
   pointer = new THREE.Vector2();
-  private pickNode(event: MouseEvent): KnitNode3D | null {
+  pickNode(event: MouseEvent, grabRadius = 0): KnitNode3D | null {
     if (!this.camera || !this.renderer) {
       return null;
     }
@@ -635,19 +635,35 @@ export class PatternViz3D {
     this.pointer.y = -((event.clientY - bounds.y) / bounds.height) * 2 + 1;
 
     this.raycaster.setFromCamera(this.pointer, this.camera);
+    if (grabRadius > 0) {
+      // Pick through the gaps inside a loop, but prefer the front layer.
+      const point = new THREE.Vector3();
+      const ray = this.raycaster.ray;
+      let closest: KnitNode3D | null = null;
+      let distance = Infinity;
+      for (const node of this.graph.getNodes()) {
+        point.copy(node.position).applyMatrix4(this.contentRoot.matrixWorld);
+        const offset = ray.distanceSqToPoint(point);
+        if (offset > grabRadius * grabRadius) continue;
+        const hit = point.sub(ray.origin).dot(ray.direction) - Math.sqrt(grabRadius * grabRadius - offset);
+        if (hit >= 0 && hit < distance) {
+          closest = node;
+          distance = hit;
+        }
+      }
+      return closest;
+    }
     const intersects = this.raycaster.intersectObjects([this.contentRoot], true);
     if (intersects.length === 0) {
       return null;
     }
 
-    const intersect = intersects.find(
-      (entry) => entry.object.name != undefined && entry.instanceId != undefined,
-    );
-    if (!intersect || intersect.instanceId === undefined) {
-      return null;
+    for (const entry of intersects) {
+      if (!entry.object.visible) continue;
+      const node = this.graph.nodes[entry.instanceId ?? entry.object.userData.nodeId];
+      if (node) return node;
     }
-
-    return this.graph.nodes[intersect.instanceId] ?? null;
+    return null;
   }
 
   onPointerMove(event: MouseEvent) {
