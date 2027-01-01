@@ -1,5 +1,6 @@
 import { eachBlock, type BlockJson, type WorkspaceJson } from "@/blocks/workspaceJson";
 import type { KnitClosure } from "@/knitgraph";
+import { sockFootCourses } from "@/knitgraph/3d/foot";
 
 type StitchRun = [type: string, stitches: number, colour: string];
 
@@ -35,6 +36,7 @@ const repeat = (TIMES: number, ...body: (StitchRun | BlockJson)[]): BlockJson =>
 
 const LACE = "#7a5ce0";
 const HAT = "#796f63";
+const DK = "#ae7659";
 const OCHRE = "#d97706";
 const SAGE = "#059669";
 const CRANBERRY = "#b91c1c";
@@ -70,15 +72,15 @@ const beanieCrown = (): BlockJson[] => {
   return rounds;
 };
 
-const wedgeToeDecrease = (knits: number): BlockJson =>
+const wedgeToeDecrease = (knits: number, color = CRIMSON): BlockJson =>
   row(
     repeat(
       2,
-      [K, 1, CRIMSON],
-      [SSK, 1, CRIMSON],
-      ...(knits ? [[K, knits, CRIMSON] as StitchRun] : []),
-      [K2TOG, 1, CRIMSON],
-      [K, 1, CRIMSON],
+      [K, 1, color],
+      [SSK, 1, color],
+      ...(knits ? [[K, knits, color] as StitchRun] : []),
+      [K2TOG, 1, color],
+      [K, 1, color],
     ),
   );
 
@@ -169,9 +171,21 @@ export const samples: Record<string, WorkspaceJson> = {
     repeat(44, row(repeat(28, [K, 2, HAT], [P, 2, HAT]))),
     ...beanieCrown(),
   ),
+  "Slow Morning DK Sock (fitted heel)": sample(
+    "dk-sock",
+    castOn(52, "ROUND", DK, "graft"),
+    repeat(80, row(repeat(13, [K, 2, DK], [P, 2, DK]))),
+    // The heel turn is geometric; these courses keep a ribbed instep and plain sole.
+    repeat(sockFootCourses(40), row(repeat(6, [K, 2, DK], [P, 2, DK]), [K, 28, DK])),
+    ...Array.from({ length: 7 }, (_, i) => [
+      row([K, 52 - 4 * i, DK]),
+      wedgeToeDecrease(20 - 2 * i, DK),
+    ]).flat(),
+    wedgeToeDecrease(6, DK),
+  ),
   "Top-Down Sock (Wedge Toe)": sample(
     "sock",
-    castOn(24, "ROUND", NAVY),
+    castOn(24, "ROUND", NAVY, "graft"),
     repeat(4, row(repeat(6, [K, 2, NAVY], [P, 2, NAVY]))),
     repeat(3, row([K, 24, CREAM]), row([K, 24, NAVY])),
     repeat(3, row([K, 24, CRIMSON])),
@@ -182,7 +196,6 @@ export const samples: Record<string, WorkspaceJson> = {
     row([K, 16, CRIMSON]),
     wedgeToeDecrease(2),
     wedgeToeDecrease(0),
-    row([BO, 8, CRIMSON]),
   ),
   "Triangle Shawl": sample(
     "shawl",
