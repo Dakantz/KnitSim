@@ -73,18 +73,6 @@ export class KnitGraph3D extends KnitGraph<KnitNode3D, KnitEdge> {
     }
   }
 
-  async step(time: number) {
-    if (!this.graph_sim) {
-      return;
-    }
-    const accumulated_movement = await this.graph_sim.step(time);
-    if (!Number.isFinite(accumulated_movement)) {
-      throw new Error("Simulation produced an invalid physics state.");
-    }
-    await this.syncGraph();
-    return accumulated_movement;
-  }
-
   knitPathPoints(node: KnitNode3D) {
     return this.knitPath(node.id).map((point) => point.clone());
   }

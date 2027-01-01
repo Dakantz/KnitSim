@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { useEventListener, useMediaQuery, useStorage } from "@vueuse/core";
-import { Axis3d, Focus, Globe, Grid2x2, Printer, Redo2, RotateCcw, SlidersHorizontal, Sparkles, Undo2, UserRound, Wrench, X } from "@lucide/vue";
+import { Axis3d, Focus, Footprints, Globe, Grid2x2, Printer, Redo2, RotateCcw, SlidersHorizontal, Sparkles, Undo2, UserRound, Wrench, X } from "@lucide/vue";
 import { PatternViz3D, PatternViz3DEvents } from "@/knitgraph/3d/viz";
 import AiAssistantDrawer from "@/components/editor/AiAssistantDrawer.vue";
 import CodeEditor from "@/components/editor/CodeEditor.vue";
@@ -31,7 +31,7 @@ import { UI_CONFIG } from "@/constants/ui";
 import { samples } from "@/blocks/samples";
 import { eachBlock } from "@/blocks/workspaceJson";
 import type { VisualsPatch } from "@/knitting/llmPattern";
-import { rowCounts } from "@/knitting/rowCounts";
+import { fitTarget, rowCounts } from "@/knitting/rowCounts";
 import { useI18n } from "@/i18n";
 import { useGlobalEditorStore, type LinkViewId } from "@/stores/globalEditorStore";
 import type { VizStatus } from "@/components/editor/editor.types";
@@ -45,12 +45,13 @@ const stacked = useMediaQuery("(max-width: 899px)");
 const editorTab = ref("pattern");
 const showLinks = useStorage("knitsim.showLinks", true);
 const visualSettings = useStorage("knitsim.visualSettings.v1", {
-  showNodes: true,
-  showForces: true,
+  showNodes: false,
+  showForces: false,
   showEdges: false,
   showNormals: false,
 });
-const showBust = useStorage("knitsim.showBust", false);
+const showBust = ref(false);
+const showFoot = ref(false);
 const showGizmos = useStorage("knitsim.showGizmos", true);
 const aiOpen = ref(false);
 const aiImportSignal = ref(0);
@@ -164,11 +165,12 @@ const preview = reactive<VizStatus>({
   isLoading: false,
   isReady: false,
   isRunning: false,
+  isSettled: false,
   step: 0,
   accDelta: 0,
 });
 
-const simulationTimeStep = ref(100);
+const simulationTimeStep = ref(0);
 const toastMessage = ref("");
 const toastVisible = ref(false);
 let toastTimerId: number | undefined;
@@ -182,6 +184,8 @@ const simulationLabel = computed(() => {
 });
 const previewStatusLabel = computed(() => {
   if (preview.isLoading) return t("preview.preparing");
+  if (preview.isRunning) return t("preview.simulating");
+  if (preview.isSettled) return t("preview.settled");
   if (preview.isReady) return t("preview.ready");
   return t("preview.idle");
 });
@@ -205,6 +209,16 @@ const hoveredStitch = computed(() => {
 });
 
 const counts = computed(() => rowCounts(store.state.graph));
+const compatibleTarget = computed(() => fitTarget(store.state.graph, counts.value));
+watch(() => store.state.revision, () => {
+  showBust.value = false;
+  showFoot.value = false;
+});
+const activeTarget = computed(() => {
+  if (compatibleTarget.value === "bust" && showBust.value) return "bust";
+  if (compatibleTarget.value === "foot" && showFoot.value) return "foot";
+  return null;
+});
 const stitchesOnNeedle = computed(
   () => counts.value[counts.value.length - 1]?.count ?? store.state.graph.nodes.filter((node) => node.rowNumber === 0).length,
 );
@@ -214,6 +228,7 @@ const viz = () => vizRendererRef.value?.getViz() ?? null;
 
 const startRun = () => {
   if (store.state.graph.nodes.length > 0) vizRendererRef.value?.startRun(store.state.graph);
+  else vizRendererRef.value?.cancelRun();
 };
 
 const togglePreview = () => (isRunActive.value ? vizRendererRef.value?.cancelRun() : startRun());
@@ -296,7 +311,9 @@ onUnmounted(() => {
   vizRendererRef.value?.cancelRun();
 });
 
-watch(() => store.state.revision, startRun);
+watch([() => store.state.revision, activeTarget], ([revision], [previous]) => {
+  if (revision !== previous || isRunActive.value) startRun();
+}, { flush: "post" });
 watch(() => store.ui.selectedStitchIds, (ids) => {
   viz()?.highlightNodes(ids);
   if (ids.length === 0 && store.ui.hoveredNodeId === null) viz()?.highlightNode(null);
@@ -454,6 +471,7 @@ watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
                 <Button size="sm" variant="outline" @click="togglePreview">{{ runLabel }}</Button>
                 <div class="ms-auto flex flex-wrap items-center gap-1.5">
                   <Button
+                    v-if="compatibleTarget === 'bust'"
                     size="sm"
                     :variant="showBust ? 'secondary' : 'outline'"
                     class="gap-1.5 text-xs"
@@ -463,6 +481,18 @@ watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
                   >
                     <UserRound class="size-3.5" />
                     <span>{{ t("preview.bust") }}</span>
+                  </Button>
+                  <Button
+                    v-if="compatibleTarget === 'foot'"
+                    size="sm"
+                    :variant="showFoot ? 'secondary' : 'outline'"
+                    class="gap-1.5 text-xs"
+                    :aria-pressed="showFoot"
+                    :title="t('preview.footHint')"
+                    @click="showFoot = !showFoot"
+                  >
+                    <Footprints class="size-3.5" />
+                    <span>{{ t("preview.foot") }}</span>
                   </Button>
                   <Button
                     size="sm"
@@ -529,7 +559,7 @@ watch(visualSettings, () => applyVisualSettings(viz()), { deep: true });
               <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <VizRenderer
                   ref="vizRendererRef"
-                  :show-human-target="showBust"
+                  :target="activeTarget"
                   :gizmos-visible="showGizmos"
                   @status="Object.assign(preview, $event)"
                   @viz-ready="onVizReady"

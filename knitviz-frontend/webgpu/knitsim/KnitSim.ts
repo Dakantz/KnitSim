@@ -1,5 +1,4 @@
 /// <reference types="@webgpu/types" />
-import * as THREE from "three";
 import { KnitEdgeDirection } from "../../src/knitgraph";
 import commonShader from "./common.wgsl?raw";
 import graphLayoutShader from "./graph/graph.layout.wgsl?raw";
@@ -32,65 +31,9 @@ export class KnitSim {
   private calculateNormalsBindGroup: GPUBindGroup | null = null;
   private orientNormalsBindGroup: GPUBindGroup | null = null;
   private nodeOrder: number[] = [];
-  private referenceCenter = new THREE.Vector3();
-  private cycleTime = 0;
-  private restPositions: Map<number, THREE.Vector3> | null = null;
-
   useCPU = false;
 
   constructor(private readonly graph: KnitGraph3D) {}
-
-  async step(time: number) {
-    const nodes = Object.values(this.graph.nodes);
-    if (nodes.length === 0) return 0;
-
-    if (!this.restPositions) {
-      this.restPositions = new Map();
-      this.referenceCenter.set(0, 0, 0);
-      for (const node of nodes) {
-        this.referenceCenter.add(node.position);
-        this.restPositions.set(node.id, node.position.clone());
-      }
-      this.referenceCenter.divideScalar(nodes.length);
-    }
-    const restPositions = this.restPositions;
-
-    const deltaTime = Number.isFinite(time) ? Math.max(0, time) : 0;
-    this.cycleTime += deltaTime;
-    const stretch = 0.5 - 0.5 * Math.cos(this.cycleTime * Math.PI);
-    const right = new THREE.Vector3(
-      this.graph.cfg.right_vector.x,
-      this.graph.cfg.right_vector.y,
-      this.graph.cfg.right_vector.z,
-    ).normalize();
-    const up = new THREE.Vector3(
-      this.graph.cfg.up_vector.x,
-      this.graph.cfg.up_vector.y,
-      this.graph.cfg.up_vector.z,
-    ).normalize();
-    const normal = up.clone().cross(right).normalize();
-    const rightScale = 1 + 0.24 * stretch;
-    const upScale = 1 + 0.12 * stretch;
-    const normalScale = 1 + 0.04 * stretch;
-    let accumulatedMovement = 0;
-
-    for (const node of nodes) {
-      const restPosition = restPositions.get(node.id);
-      if (!restPosition) continue;
-      const previousPosition = node.position.clone();
-      const offset = restPosition.clone().sub(this.referenceCenter);
-      node.position
-        .copy(this.referenceCenter)
-        .addScaledVector(right, offset.dot(right) * rightScale)
-        .addScaledVector(up, offset.dot(up) * upScale)
-        .addScaledVector(normal, offset.dot(normal) * normalScale);
-      node.velocity.copy(node.position).sub(previousPosition);
-      if (deltaTime > 0) node.velocity.divideScalar(deltaTime);
-      accumulatedMovement += node.velocity.length();
-    }
-
-    return accumulatedMovement;
-  }
 
   async prepare() {
     if (!this.device && !this.useCPU) await this.initialize();
@@ -140,14 +83,11 @@ export class KnitSim {
     layoutNodes.destroy();
     layoutParameterBuffer.destroy();
 
-    this.referenceCenter.set(0, 0, 0);
     for (let index = 0; index < this.nodeOrder.length; index++) {
       const node = this.graph.getNode(this.nodeOrder[index]);
       const offset = index * 8;
       node.position.set(nodeValues[offset], nodeValues[offset + 1], nodeValues[offset + 2]);
-      this.referenceCenter.add(node.position);
     }
-    this.referenceCenter.divideScalar(this.nodeOrder.length);
   }
 
   async calculateNormals() {
@@ -347,10 +287,6 @@ export class KnitSim {
         { binding: 8, resource: { buffer: this.calculatedNormals } },
       ],
     });
-    for (const node of this.graph.getNodes()) {
-      this.referenceCenter.add(node.position);
-    }
-    this.referenceCenter.divideScalar(this.nodeOrder.length);
   }
 
   private getNodeData() {

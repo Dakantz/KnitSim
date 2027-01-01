@@ -8,8 +8,8 @@ import * as mjs from "mathjs";
 import GUI from "three/examples/jsm/libs/lil-gui.module.min.js";
 import type { GraphConfig } from "../sim/graph.types";
 import { KnitGraph3D } from "./graph";
-import { Drape, type Swatch } from "./drape";
 import type { KnitNode3D } from "./node";
+import { Drape, type Swatch } from "./drape";
 const CLICK_DRAG_TOLERANCE_PX = 4;
 const HIGHLIGHT_COLOR = new THREE.Color(0xd946ef);
 const HOVER_COLOR = new THREE.Color(0x0ea5e9);
@@ -68,7 +68,7 @@ export class PatternViz3D {
   show_normals = false;
   show_edges = false;
   show_forces = false;
-  show_nodes = true;
+  show_nodes = false;
   drape: Drape | null = null;
   show_labels = true;
   deferCompute = false;
@@ -94,14 +94,23 @@ export class PatternViz3D {
   constructor(
     public query_renderer: string,
     graph: KnitGraph,
-    options: { deferCompute?: boolean; stage: VizRendererStage; gui?: boolean },
+    options: { deferCompute?: boolean; stage: VizRendererStage; gui?: boolean; swatch?: Swatch },
   ) {
     this.graph = new KnitGraph3D(graph);
-    this.show_forces = !this.graph.round;
+    if (options.swatch) {
+      const { stitches, diameter, cuff, rows } = options.swatch;
+      this.graph.cuffRounds = Math.round(cuff * rows / 10);
+      this.knit_dimensions.yarn_thickness = diameter * stitches * this.knit_dimensions.step_size_x / 200;
+    }
     this.deferCompute = options.deferCompute ?? false;
     this.sharedStage = options.stage;
     this.useGui = options.gui ?? false;
     this.init();
+    if (options.swatch) {
+      const { stitches, rows } = options.swatch;
+      const width = 10 / (stitches * this.knit_dimensions.step_size_x);
+      this.contentRoot.scale.set(width, 10 / rows, width);
+    }
   }
   /** Resolves once the knit geometry has been computed (or immediately if computation has not started). */
   get ready(): Promise<void> {
@@ -109,18 +118,9 @@ export class PatternViz3D {
   }
   async stepSim(time: number) {
     await this.ready;
-    const accumulated_movement = await this.graph.step(time);
-    for (const node_id in this.graph.nodes) {
-      const node = this.graph.nodes[node_id];
-      let sphere_matrix = new THREE.Matrix4().makeTranslation(node.position.x, node.position.y, node.position.z)
-      this.inst_nodemesh.setMatrixAt(node.id, sphere_matrix);
-      if (node.instanced) {
-        this.updateInstancedMeshes(node);
-      }
-      this.inst_nodemesh.instanceMatrix.needsUpdate = true;
-    }
-
-    this.render();
+    if (!this.drape) throw new Error("Fabric has not been initialized");
+    const accumulated_movement = await this.drape.step(time);
+    if (this.drape) this.render();
     return accumulated_movement;
   }
   private initGraph() {
@@ -651,6 +651,7 @@ export class PatternViz3D {
   }
 
   onPointerMove(event: MouseEvent) {
+    if (this.drape?.fabric.grab || this.clickGuard?.()) return;
     const node = this.pickNode(event);
 
     if (this.hovered_node && (!node || node.id !== this.hovered_node.id)) {
@@ -732,7 +733,7 @@ export class PatternViz3D {
   }
 
   updateClickedNode(event: MouseEvent) {
-    if (this.wasDragged(event) || this.clickGuard?.()) {
+    if (event.button !== 0 || this.wasDragged(event) || this.clickGuard?.()) {
       return;
     }
     const clickedNode = this.pickNode(event);
@@ -907,6 +908,8 @@ export class PatternViz3D {
     this.sharedStage.resize();
   }
   dispose() {
+    this.drape?.fabric.dispose();
+    this.drape = null;
     if (this.three_div) {
       d3.select(this.three_div).selectAll(".overlay-text").remove();
       this.three_div.removeEventListener("mousemove", this.pointerMoveHandler);
@@ -919,6 +922,15 @@ export class PatternViz3D {
     this.clickGuard = null;
     // contentRoot may be re-parented under a transform group, so detach from whatever owns it.
     this.contentRoot.removeFromParent();
+    const materials = new Set<THREE.Material>();
+    this.contentRoot.traverse(child => {
+      if (child instanceof THREE.InstancedMesh) child.dispose();
+      if (child instanceof THREE.ArrowHelper) child.dispose();
+      if (!(child instanceof THREE.Mesh)) return;
+      child.geometry.dispose();
+      for (const material of Array.isArray(child.material) ? child.material : [child.material]) materials.add(material);
+    });
+    materials.forEach(material => material.dispose());
     if (this.gui) {
       this.gui.destroy();
       this.gui = null;

@@ -3,13 +3,17 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowR
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Move, RotateCcw, Rotate3d, Scale3d } from "@lucide/vue";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Move, RotateCcw, Rotate3d, SlidersHorizontal } from "@lucide/vue";
+import { bustProfile, Drape, type Swatch } from "@/knitgraph/3d/drape";
+import { footCollider, sections } from "@/knitgraph/3d/foot";
+import { defaultMaterial, maxFrameSeconds, physicsHz } from "../../../webgpu/knitsim/fabric";
 import { snapshotToGraph, type GraphSnapshot } from "@/knitgraph/snapshot";
 import { PatternViz3D } from "@/knitgraph/3d/viz";
 import { frontViewFrameOptions, PreviewOrbit } from "@/three/previewOrbit";
 import { applyPreviewEnvironment, createPreviewFloor } from "@/three/previewFloor";
 import type { VizRendererStage } from "@/three/vizRendererStage";
 import type { VizStatus } from "@/components/editor/editor.types";
+import type { FitTarget } from "@/knitting/rowCounts";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
 
@@ -17,11 +21,22 @@ const initialStatus: VizStatus = {
   isLoading: false,
   isReady: false,
   isRunning: false,
+  isSettled: false,
   step: 0,
   accDelta: 0,
 };
 
-const HUMAN_REFERENCE_WIDTH = 12;
+const swatch = ref<Swatch>({
+  stitches: 22, rows: 28, diameter: 1.8, head: 55, cuff: 5, holdBrim: true, yarn: "merino",
+  row: defaultMaterial.row, column: defaultMaterial.column,
+  bend: defaultMaterial.bend, friction: defaultMaterial.friction,
+});
+const draft = reactive({ ...swatch.value });
+let swatchApplied = false;
+const grabbing = ref(false);
+const fps = ref(0);
+let profile: ReturnType<typeof bustProfile> | null = null;
+const bustOrigin = new THREE.Vector3();
 
 type TransformSnapshot = {
   position: THREE.Vector3;
@@ -49,11 +64,12 @@ const restoreTransform = (object: THREE.Object3D, snapshot: TransformSnapshot) =
 
 const props = withDefaults(
   defineProps<{
-    showHumanTarget?: boolean;
+    target: FitTarget;
     gizmosVisible?: boolean;
   }>(),
-  { showHumanTarget: false, gizmosVisible: true },
+  { gizmosVisible: true },
 );
+let renderedTarget: FitTarget = null;
 
 const emit = defineEmits<{
   (e: "status", payload: VizStatus): void;
@@ -81,8 +97,6 @@ const emitError = (context: string, error: unknown) => {
   emit("error", `${context}: ${reason}`);
 };
 
-const hasWebGpu = () => typeof navigator !== "undefined" && Boolean((navigator as Navigator & { gpu?: unknown }).gpu);
-
 const containerRef = ref<HTMLElement | null>(null);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 
@@ -93,7 +107,6 @@ const viz = shallowRef<PatternViz3D | null>(null);
 const simulationFrameId = ref<number | null>(null);
 const simulationRunning = ref(false);
 const simulationStepCount = ref(0);
-const webGpuUnavailable = ref(false);
 
 let sharedStage: VizRendererStage | null = null;
 let humanTarget: THREE.Object3D | null = null;
@@ -102,32 +115,21 @@ let humanTargetMaterial: THREE.MeshStandardMaterial | null = null;
 let knitTransformRoot: THREE.Group | null = null;
 let knitBaseTransform: TransformSnapshot | null = null;
 let knitContentBaseTransform: TransformSnapshot | null = null;
-let humanBaseTransform: TransformSnapshot | null = null;
 let humanTargetNeedsKnitAlignment = true;
 let humanLoadPromise: Promise<void> | null = null;
-const humanModelCenter = new THREE.Vector3();
-let humanModelWidth = 0;
-let humanModelHeight = 0;
 let transformControls: TransformControls | null = null;
 // Set while a gizmo drag is in progress and for the click event that immediately follows it.
 let transformInteraction = false;
 // User-applied transforms survive live pattern rebuilds until explicitly reset.
 let userKnitTransform: TransformSnapshot | null = null;
-let userHumanTransformed = false;
 // Camera is auto-framed only on the first render of a run, on target toggles and on explicit resets.
 let hasFramedPreview = false;
 let waitingForHost = false;
 
-const gizmoTarget = ref<"human" | "knit">("knit");
-const gizmoMode = ref<"translate" | "rotate" | "scale">("translate");
-const gizmoTargets = computed(() => [
-  { value: "knit" as const, label: t("preview.targetKnit") },
-  { value: "human" as const, label: t("preview.targetHuman") },
-]);
+const gizmoMode = ref<"translate" | "rotate">("translate");
 const gizmoModes = computed(() => [
   { value: "translate" as const, label: t("gizmo.move"), icon: Move },
   { value: "rotate" as const, label: t("gizmo.rotate"), icon: Rotate3d },
-  { value: "scale" as const, label: t("gizmo.scale"), icon: Scale3d },
 ]);
 const isCanvasVisible = ref(false);
 
@@ -137,7 +139,11 @@ const pendingSnapshot = shallowRef<GraphSnapshot | null>(null);
 
 const status = reactive<VizStatus>({ ...initialStatus });
 
+let simulationGeneration = 0;
 const stopSimulationLoop = () => {
+  simulationGeneration++;
+  if (!props.target) grabbing.value = false;
+  fps.value = 0;
   simulationRunning.value = false;
   if (simulationFrameId.value !== null) {
     window.cancelAnimationFrame(simulationFrameId.value);
@@ -147,7 +153,10 @@ const stopSimulationLoop = () => {
 
 const cloneInitialStatus = (): VizStatus => ({ ...initialStatus });
 
-const renderStage = () => sharedStage?.render();
+const renderStage = () => {
+  sharedStage?.render();
+  if (viz.value?.highlighted_node) viz.value.updateLabels();
+};
 
 const notifyViewportChange = () => {
   renderStage();
@@ -169,6 +178,8 @@ const restoreView = (view: ViewSnapshot) => {
 };
 
 const disposeHumanTarget = () => {
+  profile = null;
+  humanLoadPromise = null;
   if (humanTarget) {
     sharedStage?.scene.remove(humanTransformRoot ?? humanTarget);
     humanTarget.traverse((child) => {
@@ -181,17 +192,14 @@ const disposeHumanTarget = () => {
   humanTargetMaterial = null;
 };
 
-const selectedTransformTarget = () =>
-  props.showHumanTarget && gizmoTarget.value === "human" ? humanTransformRoot : knitTransformRoot;
-
 const hasTransformTarget = ref(false);
 
 const updateTransformTarget = () => {
   if (!transformControls) return;
-  const target = selectedTransformTarget();
+  const target = grabbing.value || !props.gizmosVisible ? null : knitTransformRoot;
   if (target) transformControls.attach(target);
   else transformControls.detach();
-  hasTransformTarget.value = Boolean(target);
+  hasTransformTarget.value = Boolean(knitTransformRoot);
   transformControls.setSpace("world");
   transformControls.setMode(gizmoMode.value);
   renderStage();
@@ -206,16 +214,19 @@ const detachKnitTransformRoot = () => {
 };
 
 const resetSelectedTransform = () => {
-  if (props.showHumanTarget && gizmoTarget.value === "human") {
-    userHumanTransformed = false;
-    if (humanTransformRoot && humanBaseTransform) restoreTransform(humanTransformRoot, humanBaseTransform);
-  } else if (knitTransformRoot && knitBaseTransform) {
-    userKnitTransform = null;
+  userKnitTransform = null;
+  gizmoMode.value = "translate";
+  if (viz.value?.drape && currentRunSnapshot.value) {
+    hasFramedPreview = false;
+    startRun(currentRunSnapshot.value);
+    return;
+  }
+  if (knitTransformRoot && knitBaseTransform) {
     restoreTransform(knitTransformRoot, knitBaseTransform);
     const contentRoot = viz.value?.contentRoot;
     if (contentRoot && knitContentBaseTransform) restoreTransform(contentRoot, knitContentBaseTransform);
   }
-  notifyViewportChange();
+  resetView();
 };
 
 const panPreview = (horizontal: number, vertical: number) => {
@@ -227,14 +238,13 @@ const rememberUserTransform = () => {
   const target = transformControls?.object;
   if (!target) return;
   if (target === knitTransformRoot) userKnitTransform = snapshotTransform(target);
-  else if (target === humanTransformRoot) userHumanTransformed = true;
 };
 
 const keepTransformAboveFloor = () => {
   const target = transformControls?.object;
   if (target && gizmoMode.value === "translate") {
     target.updateMatrixWorld(true);
-    const bounds = new THREE.Box3().setFromObject(target);
+    const bounds = viz.value?.drape ? viz.value.graphBounds() : new THREE.Box3().setFromObject(target);
     const floorHeight = sharedStage?.floor.group.position.y ?? 0;
     if (!bounds.isEmpty() && bounds.min.y < floorHeight) {
       target.position.y += floorHeight - bounds.min.y;
@@ -273,50 +283,41 @@ const centerKnitTransform = (currentViz: PatternViz3D) => {
 
 const alignHumanTargetToKnit = () => {
   const currentViz = viz.value;
-  if (!currentViz || !humanTarget || !humanTransformRoot || !knitTransformRoot) return false;
+  if (!props.target || !currentViz || !humanTarget || !humanTransformRoot || !knitTransformRoot) return false;
 
   knitTransformRoot.updateMatrixWorld(true);
   currentViz.contentRoot.updateMatrixWorld(true);
   const knitBounds = currentViz.graphBounds();
   if (knitBounds.isEmpty()) return false;
 
-  const knitSize = knitBounds.getSize(new THREE.Vector3());
-  const knitWidth = Math.max(knitSize.x, knitSize.z);
-  if (humanModelWidth < 1e-6 || knitWidth < 1e-6) return false;
-
-  const scale = HUMAN_REFERENCE_WIDTH / humanModelWidth;
-  humanTarget.scale.setScalar(scale);
-  humanTarget.position.copy(humanModelCenter).multiplyScalar(-scale);
-  const knitCenter = knitBounds.getCenter(new THREE.Vector3());
-  const floorY = sharedStage?.floor.group.position.y ?? knitBounds.min.y;
-  const humanY = floorY + (humanModelHeight * scale) / 2;
-  const alignedHuman = new THREE.Vector3(knitCenter.x, humanY, knitCenter.z);
-  if (!userHumanTransformed) {
-    humanTransformRoot.position.copy(alignedHuman);
-    humanTransformRoot.rotation.set(0, 0, 0);
-    humanTransformRoot.scale.set(1, 1, 1);
+  humanTransformRoot.position.set(0, 0, 0);
+  humanTarget.scale.setScalar(1);
+  humanTarget.position.set(0, 0, 0);
+  humanTransformRoot.updateMatrixWorld(true);
+  bustOrigin.set(0, sharedStage.floor.group.position.y, 0);
+  if (props.target === "foot") {
+    humanTarget.scale.setScalar(currentViz.graph.footScale);
+    bustOrigin.y += swatch.value.diameter / 5;
+    humanTransformRoot.position.copy(bustOrigin);
+    knitTransformRoot.position.copy(bustOrigin).sub(currentViz.contentRoot.position);
     humanTransformRoot.updateMatrixWorld(true);
-  }
-
-  // A short, even round tube reads as a collar: lift it to the bust's neck height.
-  const rowLengths = currentViz.graph.getNodes().filter(n => n.start_of_row).map(n => currentViz.graph.row(n).round.length);
-  const isShortTube =
-    currentViz.graph.round &&
-    rowLengths.length >= 3 &&
-    rowLengths.length <= 8 &&
-    Math.max(...rowLengths) - Math.min(...rowLengths) <= 1;
-  if (isShortTube) {
-    const neckCenterY = floorY + humanModelHeight * scale * 0.74;
-    knitTransformRoot.position.y += neckCenterY - knitCenter.y;
     knitTransformRoot.updateMatrixWorld(true);
     knitBaseTransform = snapshotTransform(knitTransformRoot);
+    humanTargetNeedsKnitAlignment = false;
+    return true;
   }
-
-  humanBaseTransform = {
-    position: alignedHuman,
-    rotation: new THREE.Euler(0, 0, 0),
-    scale: new THREE.Vector3(1, 1, 1),
-  };
+  profile = bustProfile(humanTarget, swatch.value.head);
+  humanTarget.scale.setScalar(profile.scale);
+  humanTarget.position.copy(profile.center).multiplyScalar(-profile.scale);
+  humanTransformRoot.position.copy(bustOrigin);
+  humanTransformRoot.position.y += profile.height / 2;
+  humanTransformRoot.updateMatrixWorld(true);
+  const center = knitBounds.getCenter(new THREE.Vector3());
+  knitTransformRoot.position.x -= center.x;
+  knitTransformRoot.position.z -= center.z;
+  knitTransformRoot.position.y += bustOrigin.y + profile.brow - knitBounds.min.y;
+  knitTransformRoot.updateMatrixWorld(true);
+  knitBaseTransform = snapshotTransform(knitTransformRoot);
   humanTargetNeedsKnitAlignment = false;
   return true;
 };
@@ -329,11 +330,19 @@ const framePreviewContents = () => {
   if (!sharedStage || !viz.value) return;
 
   const bounds = viz.value.graphBounds();
-  if (humanTransformRoot?.visible) {
+  const options = frontViewFrameOptions();
+  if (props.target === "foot" && humanTransformRoot?.visible) {
+    bounds.union(new THREE.Box3().setFromObject(humanTransformRoot));
+    options.direction = new THREE.Vector3(1, 0.33, 0.55);
+    options.padding = 1;
+  } else if (viz.value.graph.closure === "gather") {
+    options.direction = new THREE.Vector3(0.35, 0.45, -1);
+    options.padding = 1;
+  } else if (humanTransformRoot?.visible) {
     humanTransformRoot.updateMatrixWorld(true);
     bounds.union(new THREE.Box3().setFromObject(humanTransformRoot));
   }
-  if (!bounds.isEmpty()) sharedStage.frame(bounds, frontViewFrameOptions());
+  if (!bounds.isEmpty()) sharedStage.frame(bounds, options);
   hasFramedPreview = true;
 };
 
@@ -355,9 +364,8 @@ const setCanvasVisible = (isVisible: boolean) => {
 const setGizmosVisible = (visible: boolean) => {
   if (transformControls) {
     transformControls.enabled = visible;
-    transformControls.getHelper().visible = visible;
+    updateTransformTarget();
   }
-  renderStage();
 };
 
 const emitStatus = () => {
@@ -448,7 +456,7 @@ const createSharedStage = (): VizRendererStage | null => {
 
 const syncHumanTarget = () => {
   if (!sharedStage) return;
-  if (props.showHumanTarget && viz.value && !humanTarget && !humanLoadPromise) {
+  if (props.target && viz.value && !humanTarget && !humanLoadPromise) {
     humanTargetMaterial = new THREE.MeshStandardMaterial({
       color: 0x71858b,
       roughness: 0.65,
@@ -458,8 +466,9 @@ const syncHumanTarget = () => {
       side: THREE.DoubleSide,
     });
     const material = humanTargetMaterial;
+    const name = `human-${props.target}`;
     humanLoadPromise = new OBJLoader()
-      .loadAsync(`${import.meta.env.BASE_URL}models/human-bust.obj`)
+      .loadAsync(`${import.meta.env.BASE_URL}models/${name}.obj`)
       .then((model) => {
         if (!sharedStage || humanTargetMaterial !== material) {
           model.traverse((child) => {
@@ -467,21 +476,14 @@ const syncHumanTarget = () => {
           });
           return;
         }
-        model.name = "androgynous-human-bust";
+        model.name = `androgynous-${name}`;
         model.updateMatrixWorld(true);
         model.traverse((child) => {
           if (child instanceof THREE.Mesh) child.material = material;
         });
-        const bounds = new THREE.Box3().setFromObject(model);
-        humanModelCenter.copy(bounds.getCenter(new THREE.Vector3()));
-        const size = bounds.getSize(new THREE.Vector3());
-        humanModelWidth = Math.max(size.x, size.z);
-        humanModelHeight = size.y;
         humanTarget = model;
         humanTransformRoot = new THREE.Group();
-        humanTransformRoot.name = "human-bust-transform";
-        humanTransformRoot.position.copy(humanModelCenter);
-        humanTarget.position.copy(humanModelCenter).negate();
+        humanTransformRoot.name = `${name}-transform`;
         humanTransformRoot.add(humanTarget);
         sharedStage.scene.add(humanTransformRoot);
         humanTargetNeedsKnitAlignment = true;
@@ -495,10 +497,10 @@ const syncHumanTarget = () => {
         emitError("Human preview failed to load", error);
       })
       .finally(() => {
-        humanLoadPromise = null;
+        if (humanTargetMaterial === material) humanLoadPromise = null;
       });
   }
-  const showHuman = Boolean(props.showHumanTarget && viz.value);
+  const showHuman = Boolean(props.target && viz.value);
   if (humanTransformRoot) humanTransformRoot.visible = showHuman;
   if (humanTargetNeedsKnitAlignment && alignHumanTargetToKnit()) applyUserKnitTransform();
 
@@ -536,6 +538,7 @@ const createTransformControls = (stage: VizRendererStage) => {
     if (dragging) {
       transformInteraction = true;
     } else {
+      if (controls.object === knitTransformRoot) viz.value?.drape?.syncTransform();
       // The browser fires `click` right after `pointerup`; keep the guard up until it has been handled.
       window.setTimeout(() => (transformInteraction = false), 0);
     }
@@ -549,12 +552,6 @@ onMounted(() => {
   isMounted.value = true;
 
   if (!containerRef.value) {
-    return;
-  }
-
-  if (!hasWebGpu()) {
-    webGpuUnavailable.value = true;
-    emitStatus();
     return;
   }
 
@@ -596,11 +593,6 @@ const disposeViz = () => {
 };
 
 const startRun = (snapshot: GraphSnapshot) => {
-  if (webGpuUnavailable.value) {
-    setStatus(cloneInitialStatus());
-    return;
-  }
-
   if (snapshot.nodes.length === 0) {
     setCanvasVisible(false);
     setStatus(cloneInitialStatus());
@@ -615,8 +607,24 @@ const startRun = (snapshot: GraphSnapshot) => {
   runId.value += 1;
   waitingForHost = false;
   const currentRunId = runId.value;
+  const previous = currentRunSnapshot.value;
+  if (renderedTarget !== props.target) {
+    disposeHumanTarget();
+    renderedTarget = props.target;
+    userKnitTransform = null;
+    hasFramedPreview = false;
+  }
+  if (!swatchApplied) {
+    const sock = snapshot.closure === "graft";
+    draft.diameter = swatch.value.diameter = snapshot.closure === "gather" ? 2.5 : 1.8;
+    draft.stitches = swatch.value.stitches = sock ? 28 : 22;
+    draft.rows = swatch.value.rows = sock ? 40 : 28;
+  }
+  const sameGarment = previous && previous.closure === snapshot.closure &&
+    previous.nodes.length === snapshot.nodes.length;
+  if (!sameGarment) userKnitTransform = null;
   currentRunSnapshot.value = cloneSnapshot(snapshot);
-  const preservedView = hasFramedPreview ? saveView() : null;
+  const preservedView = hasFramedPreview && sameGarment ? saveView() : null;
   disposeViz();
 
   setStatusLoading();
@@ -643,8 +651,6 @@ const startRun = (snapshot: GraphSnapshot) => {
       }
       console.error("Failed to create renderer:", error);
       setCanvasVisible(false);
-      // navigator.gpu can exist without a usable adapter; show the same panel state as a missing API.
-      if (/webgpu/i.test(toErrorMessage(error, ""))) webGpuUnavailable.value = true;
       emitError("Render failed", error);
       setStatus(cloneInitialStatus());
     });
@@ -667,22 +673,46 @@ const toggleRun = (snapshot: GraphSnapshot) => {
   startRun(snapshot);
 };
 
-const startSimulation = (timeStep: number) => {
+const startSimulation = (timeStep: number, resume = false) => {
   if (!status.isReady || !viz.value || simulationRunning.value) {
     return;
   }
 
   stopSimulationLoop();
 
-  const normalizedTimeStepMs = Number.isFinite(timeStep) && timeStep > 0 ? timeStep : 100;
-  const physicsDelta = 0.1;
+  const current = viz.value;
+  if (!current.graph.graph_sim.physicsDevice) {
+    emitError("Simulation", t("preview.webgpuRequired"));
+    return;
+  }
+  if (!current.drape) {
+    if (props.target) {
+      emitError("Simulation", t("preview.preparingGraph"));
+      return;
+    }
+    current.drape = new Drape(current, swatch.value);
+    updateTransformTarget();
+  } else if (!resume) {
+    current.drape.restart();
+    current.render();
+  }
+  const fabric = current.drape.fabric;
+  const generation = simulationGeneration;
+  const normalizedTimeStepMs = Math.max(0, timeStep);
+  // Keep XPBD substeps constant: even small frame-time changes can excite a resting mesh.
+  let pendingSteps = 0;
   let lastStepAt = performance.now();
+  let sampleStart = lastStepAt;
+  let frames = 0;
   let stepInFlight = false;
   simulationRunning.value = true;
-  simulationStepCount.value = status.step;
+  simulationStepCount.value = resume ? status.step : 0;
 
   setStatus({
     isRunning: true,
+    isSettled: false,
+    step: simulationStepCount.value,
+    accDelta: 0,
   });
 
   const tick = (now: number) => {
@@ -694,30 +724,44 @@ const startSimulation = (timeStep: number) => {
       return;
     }
 
+    if (transformControls?.dragging) lastStepAt = now;
     const elapsed = now - lastStepAt;
-    if (elapsed >= normalizedTimeStepMs && !stepInFlight) {
+    if (elapsed >= Math.max(normalizedTimeStepMs, 1000 / physicsHz) && !stepInFlight) {
       lastStepAt = now;
+      pendingSteps += Math.min(elapsed / 1000, maxFrameSeconds) * physicsHz;
+      const steps = Math.floor(pendingSteps);
+      pendingSteps -= steps;
       stepInFlight = true;
       const steppedViz = viz.value;
       steppedViz
-        .stepSim(physicsDelta)
+        .stepSim(steps / physicsHz)
         .then((accDeltaRaw) => {
-          if (viz.value !== steppedViz || !simulationRunning.value) {
+          if (generation !== simulationGeneration || viz.value !== steppedViz || !simulationRunning.value) {
             return;
           }
           if (typeof accDeltaRaw !== "number" || !Number.isFinite(accDeltaRaw)) {
             throw new Error("Simulation produced an invalid physics state.");
           }
           simulationStepCount.value += 1;
+          frames++;
+          const end = performance.now();
+          if (end - sampleStart >= 1000) {
+            fps.value = Math.round(1000 * frames / (end - sampleStart));
+            frames = 0;
+            sampleStart = end;
+          }
+          const settled = fabric.settled;
+          if (settled) stopSimulationLoop();
           setStatus({
-            isRunning: true,
+            isRunning: !settled,
+            isSettled: settled,
             step: simulationStepCount.value,
             accDelta: accDeltaRaw,
           });
           emit("viewport-change");
         })
         .catch((error) => {
-          if (viz.value !== steppedViz) {
+          if (generation !== simulationGeneration || viz.value !== steppedViz) {
             return;
           }
           console.error("Simulation step failed:", error);
@@ -816,6 +860,30 @@ const waitForHostToStart = async () => {
   return false;
 };
 
+const prepareFit = (current: PatternViz3D, target: NonNullable<FitTarget>) => {
+  if (!humanTarget) throw new Error("Mannequin unavailable");
+  const clearance = swatch.value.diameter / 10;
+  const scarf = target === "bust" && !current.graph.round;
+  const neck = scarf && profile ? {
+    center: bustOrigin.clone().add(new THREE.Vector3(0, profile.neckHeight, 0)),
+    radius: profile.neckRadius,
+  } : undefined;
+  const drape = new Drape(current, swatch.value, true, neck);
+  if (target === "foot") {
+    drape.fit(footCollider(bustOrigin, clearance, current.graph.footScale), false,
+      { origin: bustOrigin, clearance, scale: current.graph.footScale, sections });
+  } else {
+    if (!profile) throw new Error("Bust profile unavailable");
+    const collide = profile.collider(bustOrigin, clearance);
+    drape.fit(point => {
+      const floor = scarf && point.y < bustOrigin.y + clearance;
+      if (floor) point.y = bustOrigin.y + clearance;
+      return collide(point) || floor;
+    }, swatch.value.holdBrim, { origin: bustOrigin, clearance, radii: profile.radii, spacing: profile.spacing });
+  }
+  return drape;
+};
+
 const createRenderer = async (snapshot: GraphSnapshot, startedRunId: number, preservedView: ViewSnapshot | null) => {
   if (!(await waitForHostToStart())) {
     waitingForHost = true;
@@ -830,17 +898,22 @@ const createRenderer = async (snapshot: GraphSnapshot, startedRunId: number, pre
   const graph = snapshotToGraph(snapshot);
   const nextViz = new PatternViz3D(`#${hostId}`, graph, {
     stage,
+    swatch: swatch.value,
     deferCompute: true,
   });
   try {
+    if (props.target === "foot") {
+      nextViz.graph.sockScale = nextViz.contentRoot.scale.clone();
+    }
     await nextViz.computeKnits();
+    if (props.target && !nextViz.graph.graph_sim.physicsDevice) throw new Error(t("preview.webgpuRequired"));
     if (runId.value !== startedRunId) {
       nextViz.dispose();
       return false;
     }
     nextViz.resize();
     nextViz.clickGuard = () =>
-      transformInteraction || Boolean(transformControls?.dragging) || (transformControls?.enabled === true && transformControls.axis !== null);
+      grabbing.value || transformInteraction || Boolean(transformControls?.dragging) || (transformControls?.enabled === true && transformControls.axis !== null);
     viz.value = nextViz;
     centerKnitTransform(nextViz);
     applyUserKnitTransform();
@@ -848,6 +921,20 @@ const createRenderer = async (snapshot: GraphSnapshot, startedRunId: number, pre
     syncHumanTarget();
     if (humanLoadPromise) await humanLoadPromise;
     if (viz.value !== nextViz) return false;
+    if (props.target) {
+      const cancelled = () => runId.value !== startedRunId || viz.value !== nextViz;
+      nextViz.drape = prepareFit(nextViz, props.target);
+      await nextViz.drape.settleFit(cancelled);
+      if (cancelled()) return false;
+      // The settled garment (especially the scarf) can be far from the construction pivot.
+      if (knitTransformRoot) {
+        const center = nextViz.graphBounds().getCenter(new THREE.Vector3());
+        nextViz.contentRoot.position.sub(knitTransformRoot.worldToLocal(center.clone()));
+        knitTransformRoot.position.copy(center);
+        knitTransformRoot.updateMatrixWorld(true);
+      }
+      updateTransformTarget();
+    }
     if (preservedView) restoreView(preservedView);
     else framePreviewContents();
   } catch (error) {
@@ -862,21 +949,9 @@ const createRenderer = async (snapshot: GraphSnapshot, startedRunId: number, pre
   return true;
 };
 
-watch(
-  () => props.showHumanTarget,
-  async () => {
-    syncHumanTarget();
-    if (humanLoadPromise) await humanLoadPromise;
-    framePreviewContents();
-    emit("viewport-change");
-  },
-  { flush: "post" },
-);
-
 watch(() => props.gizmosVisible, setGizmosVisible);
 
-watch([gizmoTarget, gizmoMode], updateTransformTarget);
-
+watch(gizmoMode, updateTransformTarget);
 onBeforeUnmount(() => {
   isMounted.value = false;
   if (resizeObserver.value) {
@@ -906,19 +981,16 @@ defineExpose({
 <template>
   <div class="viz-renderer @container rounded-md" ref="containerRef">
     <div :id="hostId" class="viz-host">
-      <canvas ref="canvasRef" class="shared-viz-canvas" :class="{ hidden: !isCanvasVisible }"></canvas>
+      <canvas ref="canvasRef" class="shared-viz-canvas" :class="{ hidden: !isCanvasVisible, invisible: status.isLoading && !!props.target }"
+></canvas>
+    </div>
+    <div v-if="status.isReady" class="absolute top-2 end-2 z-5 flex flex-col items-end gap-1">
+      <div class="flex items-center gap-2 rounded-lg bg-background/90 p-1 text-xs">
+        <span v-if="fps">{{ fps }} FPS</span>
+      </div>
     </div>
     <div
-      v-if="webGpuUnavailable"
-      role="status"
-      aria-live="polite"
-      class="absolute inset-0 z-5 flex flex-col items-center justify-center gap-1.5 bg-muted/40 p-6 text-center"
-    >
-      <span class="text-sm font-medium text-foreground">{{ t("preview.webgpuUnavailableTitle") }}</span>
-      <span class="max-w-sm text-xs text-muted-foreground">{{ t("preview.webgpuUnavailableHint") }}</span>
-    </div>
-    <div
-      v-if="isCanvasVisible"
+      v-if="isCanvasVisible && status.isReady"
       class="pointer-events-none absolute inset-x-2 bottom-2 z-4 flex items-end justify-between gap-2"
       :aria-label="t('gizmo.toolbar')"
     >
@@ -941,26 +1013,14 @@ defineExpose({
         v-if="gizmosVisible"
         class="pointer-events-auto ms-auto flex min-w-0 flex-wrap items-center justify-end gap-1 rounded-xl border border-border/80 bg-background/90 p-1 shadow-sm backdrop-blur-sm"
       >
-        <div v-if="showHumanTarget" class="flex items-center gap-1 border-e pe-1" role="group" :aria-label="t('gizmo.object')">
-          <Button
-            v-for="target in gizmoTargets"
-            :key="target.value"
-            size="xs"
-            :variant="gizmoTarget === target.value ? 'secondary' : 'ghost'"
-            :aria-pressed="gizmoTarget === target.value"
-            @click="gizmoTarget = target.value"
-          >
-            {{ target.label }}
-          </Button>
-        </div>
         <Button
           v-for="mode in gizmoModes"
           :key="mode.value"
           size="xs"
-          :variant="gizmoMode === mode.value ? 'secondary' : 'ghost'"
-          :aria-pressed="gizmoMode === mode.value"
+          :variant="!grabbing && gizmoMode === mode.value ? 'secondary' : 'ghost'"
+          :aria-pressed="!grabbing && gizmoMode === mode.value"
           :title="mode.label"
-          @click="gizmoMode = mode.value"
+          @click="grabbing = false; gizmoMode = mode.value"
         >
           <component :is="mode.icon" />
           <span class="hidden @md:inline">{{ mode.label }}</span>
